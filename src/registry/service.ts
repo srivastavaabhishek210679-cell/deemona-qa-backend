@@ -14,8 +14,13 @@ export interface Application {
   /** Pages and controls found by exploring the app (see src/compiler/explore.ts). */
   siteMap: string;
   notes: string;
+  description: string;
+  /** Only active applications can be run, by hand or on a schedule. */
+  status: AppStatus;
   createdAt: string;
 }
+
+export type AppStatus = 'active' | 'inactive' | 'archived';
 
 /** How to sign in to an application's web form. Every field is optional; defaults suit most forms. */
 export interface LoginRecipe {
@@ -51,6 +56,8 @@ const appFromRow = (r: any): Application => ({
   loginRecipe: (r.login_recipe ?? {}) as LoginRecipe,
   siteMap: r.site_map ?? '',
   notes: r.notes ?? '',
+  description: r.description ?? '',
+  status: (r.status ?? 'active') as AppStatus,
   createdAt: new Date(r.created_at).toISOString(),
 });
 
@@ -144,12 +151,12 @@ export class TenantRegistry {
     return appFromRow(rows[0]);
   }
 
-  async createApplication(input: { name: string; baseUrl: string; environment?: string; stack?: string; loginRecipe?: LoginRecipe }) {
+  async createApplication(input: { name: string; baseUrl: string; environment?: string; stack?: string; loginRecipe?: LoginRecipe; description?: string }) {
     try {
       const { rows } = await this.db.query(
-        `INSERT INTO applications (tenant_id, name, base_url, environment, stack, login_recipe)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING *`,
-        [this.tenantId, input.name, input.baseUrl, input.environment ?? 'staging', input.stack ?? '', JSON.stringify(input.loginRecipe ?? {})],
+        `INSERT INTO applications (tenant_id, name, base_url, environment, stack, login_recipe, description)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING *`,
+        [this.tenantId, input.name, input.baseUrl, input.environment ?? 'staging', input.stack ?? '', JSON.stringify(input.loginRecipe ?? {}), input.description ?? ''],
       );
       return appFromRow(rows[0]);
     } catch (e: any) {
@@ -162,15 +169,16 @@ export class TenantRegistry {
 
   async updateApplication(
     id: string,
-    patch: Partial<{ name: string; baseUrl: string; environment: string; stack: string; loginRecipe: LoginRecipe; siteMap: string; notes: string }>,
+    patch: Partial<{ name: string; baseUrl: string; environment: string; stack: string; loginRecipe: LoginRecipe; siteMap: string; notes: string; description: string; status: AppStatus }>,
   ) {
     const current = await this.getApplication(id);
     const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) };
     try {
       const { rows } = await this.db.query(
-        `UPDATE applications SET name = $3, base_url = $4, environment = $5, stack = $6, login_recipe = $7::jsonb, site_map = $8, notes = $9
+        `UPDATE applications SET name = $3, base_url = $4, environment = $5, stack = $6, login_recipe = $7::jsonb, site_map = $8, notes = $9,
+                 description = $10, status = $11
           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
-        [this.tenantId, id, next.name, next.baseUrl, next.environment, next.stack, JSON.stringify(next.loginRecipe ?? {}), next.siteMap ?? '', next.notes ?? ''],
+        [this.tenantId, id, next.name, next.baseUrl, next.environment, next.stack, JSON.stringify(next.loginRecipe ?? {}), next.siteMap ?? '', next.notes ?? '', next.description ?? '', next.status ?? 'active'],
       );
       return appFromRow(rows[0]);
     } catch (e: any) {

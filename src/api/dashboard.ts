@@ -85,6 +85,14 @@ const newApp = z.object({
   stack: z.string().trim().max(200).optional(),
   loginPath: z.string().trim().max(200).regex(/^\//, 'The sign-in page path must start with /').default('/login'),
   successUrlContains: z.string().trim().max(200).optional(),
+  description: z.string().trim().max(300).optional(),
+});
+const appPatch = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  baseUrl: z.string().trim().max(500).url().refine((u) => /^https?:\/\//i.test(u), 'Use an address starting with http:// or https://').optional(),
+  environment: z.enum(['production', 'staging', 'development', 'other']).optional(),
+  description: z.string().trim().max(300).optional(),
+  status: z.enum(['active', 'inactive', 'archived']).optional(),
 });
 const loginBody = z.object({
   label: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/, 'Use letters, digits, dot, dash or underscore, up to 40 characters, e.g. A-owner'),
@@ -368,8 +376,27 @@ export function createDashboard(deps: DashboardDeps) {
         passing: latest.filter((x) => x.status === 'pass').length,
         neverRun: approvedIds.length - latest.length,
       };
+      // Pass rate of each of the last 7 finished runs (oldest first), and how many runs there were.
+      const recent = (
+        await db.query(
+          `SELECT r.id,
+                  count(*) FILTER (WHERE rr.status = 'pass')::int AS p,
+                  count(*) FILTER (WHERE rr.status IN ('fail','blocked'))::int AS f
+             FROM runs r LEFT JOIN run_results rr ON rr.run_id = r.id
+            WHERE r.tenant_id = $1 AND r.application_id = $2 AND r.status IN ('completed','cancelled','failed')
+            GROUP BY r.id, r.created_at ORDER BY r.created_at DESC LIMIT 7`,
+          [tenantId, a.id],
+        )
+      ).rows as { p: number; f: number }[];
+      const passTrend = recent.filter((x) => x.p + x.f > 0).map((x) => Math.round((x.p / (x.p + x.f)) * 1000) / 10).reverse();
+      const runCount = Number(
+        (await db.query(`SELECT count(*)::int AS n FROM runs WHERE tenant_id = $1 AND application_id = $2 AND status IN ('completed','cancelled','failed')`, [tenantId, a.id])).rows[0]?.n ?? 0,
+      );
       out.push({
         health,
+        description: a.description, status: a.status, runCount, passTrend,
+        // Coverage: share of the application's cases that have an approved test.
+        coverage: total ? Math.round((states.approved / total) * 1000) / 10 : 0,
         id: a.id, name: a.name, baseUrl: a.baseUrl, environment: a.environment, stack: a.stack,
         cases: total, ...states, notCompiled: Math.max(0, total - compiled.size), lastRun,
       });
@@ -387,8 +414,24 @@ export function createDashboard(deps: DashboardDeps) {
     const created = await registry.createApplication({
       name: b.name, baseUrl: b.baseUrl, environment: b.environment, stack: b.stack,
       loginRecipe: { path: b.loginPath, ...(b.successUrlContains ? { successUrlContains: b.successUrlContains } : {}) },
+      description: b.description,
     });
     res.status(201).json({ id: created.id, name: created.name });
+  });
+
+  // Edit an application's details, or mark it inactive / archived (and back).
+  app.patch('/api/apps/:id', need(CAN_APPROVE), async (req, res) => {
+    const { registry, tenantId } = stores(res);
+    const b = appPatch.parse(req.body ?? {});
+    if (b.baseUrl && deps.blockPrivateTargets && isPrivateTarget(b.baseUrl)) {
+      throw new AuthError('This address points at a private or local network, which a hosted QA server cannot test. Use the application\'s public address.', 400);
+    }
+    const id = appId(req);
+    if (b.status && b.status !== 'active' && manager.hasRunFor(tenantId, id)) {
+      throw new AuthError('A run of this application is going or waiting. Wait for it to finish, or cancel it, first.', 409);
+    }
+    const a = await registry.updateApplication(id, b);
+    res.json({ id: a.id, name: a.name, status: a.status, description: a.description });
   });
 
   // Test logins: the password goes in, is encrypted at once, and never comes back out.
@@ -537,6 +580,9 @@ export function createDashboard(deps: DashboardDeps) {
     const { tenantId, registry, scenarioStore } = stores(res);
     const id = appId(req);
     const a = await registry.getApplication(id);
+    if (a.status !== 'active') {
+      throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
+    }
     const body = z
       .object({
         ids: idList.optional(),

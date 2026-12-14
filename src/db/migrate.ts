@@ -297,6 +297,15 @@ export const migrations: { id: string; sql: string }[] = [
       );
     `,
   },
+  {
+    id: '010_app_status',
+    sql: `
+      -- A short description shown in the application registry, and whether the application is in use.
+      ALTER TABLE applications ADD COLUMN description text NOT NULL DEFAULT '';
+      ALTER TABLE applications ADD COLUMN status text NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','inactive','archived'));
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

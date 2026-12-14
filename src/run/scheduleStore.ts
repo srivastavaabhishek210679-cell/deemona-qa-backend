@@ -89,13 +89,13 @@ export class ScheduleStore {
 }
 
 /** Schedules that are due now, across every workspace. */
-export async function dueSchedules(db: Db, now: Date, limit = 25): Promise<(ScheduleRow & { applicationName: string })[]> {
+export async function dueSchedules(db: Db, now: Date, limit = 25): Promise<(ScheduleRow & { applicationName: string; applicationStatus: string })[]> {
   const { rows } = await db.query(
-    `SELECT s.*, a.name AS application_name FROM schedules s JOIN applications a ON a.id = s.application_id
+    `SELECT s.*, a.name AS application_name, a.status AS application_status FROM schedules s JOIN applications a ON a.id = s.application_id
       WHERE s.enabled AND s.next_run_at IS NOT NULL AND s.next_run_at <= $1 ORDER BY s.next_run_at LIMIT $2`,
     [now.toISOString(), limit],
   );
-  return rows.map((r: any) => ({ ...fromRow(r), applicationName: r.application_name as string }));
+  return rows.map((r: any) => ({ ...fromRow(r), applicationName: r.application_name as string, applicationStatus: (r.application_status ?? 'active') as string }));
 }
 
 /** Moves a due schedule on to its next time. False if something else already did. */

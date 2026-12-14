@@ -64,7 +64,7 @@ const ids = () => ({ db, vault: vault(), tenantId, applicationId: appId });
 const reset = () => { ctxReports = []; ctxNotes = []; calls.length = 0; };
 
 describe('cost estimate', () => {
-  const app = { name: 'X', baseUrl: 'https://x.example.com', stack: '', notes: '', siteMap: 'PAGE /a\nheadings: A', loginRecipe: {}, environment: 'staging', id: 'i', createdAt: '' };
+  const app = { name: 'X', baseUrl: 'https://x.example.com', stack: '', notes: '', siteMap: 'PAGE /a\nheadings: A', loginRecipe: {}, environment: 'staging', id: 'i', createdAt: '', description: '', status: 'active' as const };
   const scenarios = ['A', 'B', 'C', 'D'].map((i) => ({ ...sc(i), id: i }) as any);
   const base = { app, scenarios, existing: new Set<string>(['A']), force: false, trial: true, loginLabels: ['A-owner'], recordings: new Map(), model: 'claude-haiku-4-5' };
 

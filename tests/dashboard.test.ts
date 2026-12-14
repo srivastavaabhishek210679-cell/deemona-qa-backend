@@ -308,3 +308,23 @@ describe('overview', () => {
     await request(dash).get('/api/overview').set('Host', HOST).expect(401);
   });
 });
+
+describe('application registry', () => {
+  it('edits details, changes status, refuses runs of an inactive app, and reports coverage', async () => {
+    const list0 = await request(dash).get('/api/apps').set('Host', HOST).set('Cookie', cookie).expect(200);
+    const a0 = list0.body.apps.find((a: any) => a.id === appId);
+    expect(a0.status).toBe('active');
+    expect(typeof a0.coverage).toBe('number');
+    expect(Array.isArray(a0.passTrend)).toBe(true);
+    await request(dash).patch('/api/apps/' + appId).set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1')
+      .send({ description: 'Finance operations', status: 'inactive' }).expect(200);
+    const list1 = await request(dash).get('/api/apps').set('Host', HOST).set('Cookie', cookie).expect(200);
+    const a1 = list1.body.apps.find((a: any) => a.id === appId);
+    expect(a1.description).toBe('Finance operations');
+    expect(a1.status).toBe('inactive');
+    const r = await request(dash).post('/api/apps/' + appId + '/runs').set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({}).expect(409);
+    expect(r.body.error).toMatch(/inactive/);
+    await request(dash).patch('/api/apps/' + appId).set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({ status: 'paused' }).expect(400);
+    await request(dash).patch('/api/apps/' + appId).set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({ status: 'active' }).expect(200);
+  });
+});

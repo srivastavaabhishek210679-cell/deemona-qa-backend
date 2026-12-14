@@ -63,13 +63,17 @@ export class Scheduler {
     }
   }
 
-  private async fire(s: ScheduleRow & { applicationName: string }, now: Date): Promise<void> {
+  private async fire(s: ScheduleRow & { applicationName: string; applicationStatus?: string }, now: Date): Promise<void> {
     const next = nextRunAt(s, now);
     if (!(await claimSchedule(this.db, s, next, now))) return;
 
     const lateMs = now.getTime() - s.nextRunAt!.getTime();
     if (lateMs > (this.opts.catchUpMs ?? 2 * 3_600_000)) {
       await noteSchedule(this.db, s.id, 'missed', 'Missed: the dashboard was not running at the scheduled time. Skipped.');
+      return;
+    }
+    if (s.applicationStatus && s.applicationStatus !== 'active') {
+      await noteSchedule(this.db, s.id, 'skipped', `Skipped: ${s.applicationName} is ${s.applicationStatus}.`);
       return;
     }
     if (this.manager.hasRunFor(s.tenantId, s.applicationId)) {
