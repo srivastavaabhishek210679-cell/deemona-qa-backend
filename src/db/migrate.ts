@@ -398,6 +398,22 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX case_comments_case ON case_comments (application_id, external_id);
     `,
   },
+  {
+    id: '013_import_mappings',
+    sql: `
+      -- Column mappings people saved in the import wizard, reused when a file has the same headers.
+      CREATE TABLE import_mappings (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        header_sig text NOT NULL DEFAULT '',
+        mapping jsonb NOT NULL,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, name)
+      );
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

@@ -411,3 +411,57 @@ describe('test case details and approval', () => {
     await H(request(dash).post(base + '/cases/delete')).send({ ids: ['DET-001'] }).expect(200);
   });
 });
+
+describe('import wizard', () => {
+  const H = (r: any) => r.set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1');
+  it('uploads, maps, previews, imports and reports skipped rows', async () => {
+    const base = '/api/apps/' + appId;
+    const csv = 'Test Case ID;Title;Module;Test Steps;Expected Result;Priority;Type\n' +
+      'WIZ-001;Sign in works;Auth;"Open the page; sign in";Dashboard opens;High;Functional\n' +
+      'WIZ-002;Bad password;Auth;Type a wrong password;An error shows;P2;Negative\n' +
+      'WIZ-002;Copy;Auth;Again;Again;Low;UI\n' +
+      'bad id;No;Auth;Steps;Exp;Low;UI\n' +
+      'WIZ-003;No expected;Auth;Steps here;;Low;UI\n';
+    const up = await H(request(dash).post(base + '/import/upload')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'cases.csv').send(Buffer.from(csv)).expect(200);
+    expect(up.body.tables).toHaveLength(1);
+    const t = up.body.tables[0];
+    expect(t.mapping).toMatchObject({ id: 'Test Case ID', title: 'Title', module: 'Module', steps: 'Test Steps', expected: 'Expected Result', priority: 'Priority', testType: 'Type' });
+    expect(t.rowCount).toBe(5);
+    const pv = await H(request(dash).post(base + '/import/preview')).send({ token: up.body.token, table: 0, mapping: t.mapping, options: { autoTags: true } }).expect(200);
+    expect(pv.body.summary).toMatchObject({ rows: 5, new: 2, duplicate: 1, invalid: 2, willImport: 2 });
+    expect(pv.body.records.find((r: any) => r.id === 'WIZ-001').tags).toContain('login');
+    // Leaving a required field unmapped is reported.
+    const pv2 = await H(request(dash).post(base + '/import/preview')).send({ token: up.body.token, mapping: { ...t.mapping, expected: '' } }).expect(200);
+    expect(pv2.body.insights.missingRequired).toEqual(['expected']);
+    const cm = await H(request(dash).post(base + '/import/commit')).send({ token: up.body.token, table: 0, mapping: t.mapping, options: { autoTags: true } }).expect(200);
+    expect(cm.body).toMatchObject({ added: 2, updated: 0, skipped: 3 });
+    expect(cm.body.skippedRows.map((r: any) => r.reason).join(' ')).toMatch(/earlier in the file/);
+    // The upload is used up.
+    await H(request(dash).post(base + '/import/preview')).send({ token: up.body.token, mapping: t.mapping }).expect(404);
+    // Same file again, with "update existing" off: nothing changes.
+    const up2 = await H(request(dash).post(base + '/import/upload')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'cases.csv').send(Buffer.from(csv.replace('Dashboard opens', 'Dashboard opens fast'))).expect(200);
+    const cm2 = await H(request(dash).post(base + '/import/commit')).send({ token: up2.body.token, mapping: t.mapping, options: { updateExisting: false } }).expect(200);
+    expect(cm2.body).toMatchObject({ added: 0, updated: 0 });
+    expect(cm2.body.skippedRows.find((r: any) => r.id === 'WIZ-001').reason).toMatch(/Update existing/);
+    // A saved mapping is offered for a file with the same headers.
+    await H(request(dash).post('/api/import-mappings')).send({ name: 'Semicolon CSV', header: t.header, mapping: { ...t.mapping, title: 'Module' } }).expect(200);
+    const up3 = await H(request(dash).post(base + '/import/upload')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'cases.csv').send(Buffer.from(csv)).expect(200);
+    expect(up3.body.tables[0].savedMapping).toBe('Semicolon CSV');
+    // Another workspace cannot use this upload.
+    await request(dash).post(base + '/import/preview').set('Host', HOST).set('Cookie', otherCookie).set('X-QA-Dashboard', '1').send({ token: up3.body.token }).expect(404);
+    await H(request(dash).post(base + '/cases/delete')).send({ ids: ['WIZ-001', 'WIZ-002'] }).expect(200);
+  });
+  it('reads every sheet of the sample template and refuses old .xls files', async () => {
+    const base = '/api/apps/' + appId;
+    const fs = await import('node:fs');
+    const buf = fs.readFileSync(new URL('./fixtures/sample-template.xlsx', import.meta.url));
+    const up = await H(request(dash).post(base + '/import/upload')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'sample.xlsx').send(buf).expect(200);
+    const tc = up.body.tables.find((t: any) => t.name === 'Test Cases');
+    expect(tc.rowCount).toBe(20);
+    expect(tc.mapping).toMatchObject({ id: 'ID', steps: 'Steps', expected: 'Expected', module: 'Module', priority: 'Priority', testType: 'Test Type', preconditions: 'Preconditions', testData: 'Test Data' });
+    const i = up.body.tables.indexOf(tc);
+    const pv = await H(request(dash).post(base + '/import/preview')).send({ token: up.body.token, table: i, mapping: tc.mapping }).expect(200);
+    expect(pv.body.summary.new).toBe(20);
+    await H(request(dash).post(base + '/import/upload')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'old.xls').send(Buffer.from([0xd0, 0xcf])).expect(400);
+  });
+});

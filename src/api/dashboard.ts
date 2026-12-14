@@ -28,6 +28,7 @@ import { describeSchedule, scheduleInput } from '../run/schedule.js';
 import { MAX_SCHEDULES_PER_APP, ScheduleStore, type ScheduleRow } from '../run/scheduleStore.js';
 import { ScenarioStore, CaseExistsError } from '../scenarios/store.js';
 import { CASE_ID, PRIORITIES, TEST_TYPES } from '../docs/types.js';
+import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, scenariosFromText, type Mapping, type ReadFile } from '../docs/wizard.js';
 import ExcelJS from 'exceljs';
 
 export type { StartRun } from '../run/manager.js';
@@ -73,11 +74,13 @@ const CAN_RUN: Role[] = ['owner', 'admin', 'qa_lead', 'tester'];
 const CAN_APPROVE: Role[] = ['owner', 'admin', 'qa_lead'];
 const CAN_MANAGE: Role[] = ['owner', 'admin'];
 const MAX_DOC_BYTES = 15 * 1024 * 1024;
+const SECRET_LIKE = /password|passwd|secret|token|api.?key|otp|pin\b|@.*\.|^\+?\d[\d -]{8,}$/i;
 const DOC_TYPES: Record<string, (b: Buffer) => boolean> = {
   '.pdf': (b) => b.subarray(0, 5).toString('latin1') === '%PDF-',
   '.docx': (b) => b[0] === 0x50 && b[1] === 0x4b,
   '.xlsx': (b) => b[0] === 0x50 && b[1] === 0x4b,
   '.md': (b) => !b.subarray(0, 4096).includes(0),
+  '.csv': (b) => !b.subarray(0, 4096).includes(0),
   '.markdown': (b) => !b.subarray(0, 4096).includes(0),
 };
 const newApp = z.object({
@@ -451,6 +454,148 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   // The scenario document arrives as the raw body; its name comes in a header.
+  // ---- import wizard: upload, map columns, preview and check, then import ----
+  // Uploaded files wait here (in memory, never on disk) for 30 minutes while the person maps and checks them.
+  const uploads = new Map<string, { tenantId: string; appId: string; fileName: string; size: number; read: ReadFile; at: number }>();
+  const sweep = () => { const cut = Date.now() - 30 * 60_000; for (const [k, v] of uploads) if (v.at < cut) uploads.delete(k); while (uploads.size > 50) uploads.delete(uploads.keys().next().value!); };
+  const getUpload = (res: Response, appIdValue: string, token: string) => {
+    const u = uploads.get(token);
+    if (!u || u.tenantId !== me(res).tenantId || u.appId !== appIdValue) throw new NotFoundError('That upload has expired. Upload the file again.');
+    u.at = Date.now();
+    return u;
+  };
+  const mappingSchema = z.object(Object.fromEntries(FIELDS.map((f) => [f, z.string().max(200).optional()]))) as z.ZodType<Mapping>;
+  const wizOpts = z.object({ updateExisting: z.boolean().default(true), skipDuplicates: z.boolean().default(true), autoTags: z.boolean().default(false) }).default({ updateExisting: true, skipDuplicates: true, autoTags: false });
+  const pickTables = (u: { read: ReadFile }, table: number | 'all') => (table === 'all' ? u.read.tables : [u.read.tables[table]].filter(Boolean)) as ReadFile['tables'];
+  const existingHashes = async (tenantId: string, id: string) =>
+    new Map(((await db.query('SELECT external_id, source_hash FROM scenarios WHERE tenant_id = $1 AND application_id = $2', [tenantId, id])).rows as any[]).map((r) => [r.external_id as string, r.source_hash as string]));
+
+  app.post('/api/apps/:id/import/upload', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || !body.length) throw new AuthError('No file was received.', 400);
+    let fileName = '';
+    try { fileName = decodeURIComponent(req.header('x-file-name') ?? ''); } catch { /* unnamed */ }
+    fileName = fileName.replace(/[\\/\u0000-\u001f]/g, '').slice(0, 160);
+    const ext = (/\.[A-Za-z0-9]{1,8}$/.exec(fileName)?.[0] ?? '').toLowerCase();
+    if (ext === '.xls') throw new AuthError('Old .xls files cannot be read. Open the file in Excel and save it as .xlsx.', 400);
+    const looksRight = DOC_TYPES[ext];
+    if (!looksRight) throw new AuthError('Use an Excel (.xlsx), CSV, Word (.docx), PDF or Markdown (.md) file.', 400);
+    if (!looksRight(body)) throw new AuthError(`That file does not look like a real ${ext} file.`, 400);
+    const tmp = path.join(os.tmpdir(), `qa-wizard-${randomBytes(8).toString('hex')}${ext}`);
+    await writeFile(tmp, body, { mode: 0o600 });
+    let read: ReadFile;
+    try {
+      read = await readImportFile(tmp, ext);
+    } catch (e) {
+      throw new AuthError(`The file could not be read: ${e instanceof Error ? e.message : String(e)}`, 400);
+    } finally {
+      await rm(tmp, { force: true });
+    }
+    sweep();
+    const token = randomBytes(18).toString('base64url');
+    uploads.set(token, { tenantId, appId: id, fileName, size: body.length, read, at: Date.now() });
+    const saved = (await db.query('SELECT id, name, header_sig, mapping FROM import_mappings WHERE tenant_id = $1 ORDER BY name', [tenantId])).rows as any[];
+    res.json({
+      token, fileName, size: body.length, kind: read.kind, warnings: read.warnings.slice(0, 20),
+      textCases: read.kind === 'text' ? read.textScenarios?.length ?? 0 : undefined,
+      tables: read.tables.map((t) => {
+        const sig = headerSignature(t.header);
+        const match = saved.find((m) => m.header_sig === sig);
+        return { name: t.name, header: t.header, rowCount: t.rows.length, sample: t.rows.slice(0, 5), mapping: match ? match.mapping : autoMap(t.header), savedMapping: match ? match.name : null };
+      }),
+      savedMappings: saved.map((m) => ({ id: m.id, name: m.name, mapping: m.mapping })),
+      fields: FIELDS, required: REQUIRED,
+    });
+  });
+
+  app.post('/api/apps/:id/import/preview', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId } = stores(res);
+    const id = appId(req);
+    const b = z.object({ token: z.string().max(60), table: z.union([z.number().int().min(0), z.literal('all')]).default(0), mapping: mappingSchema.default({}), options: wizOpts }).parse(req.body ?? {});
+    const u = getUpload(res, id, b.token);
+    const existing = await existingHashes(tenantId, id);
+    const rows = u.read.kind === 'text' ? scenariosFromText(u.read.textScenarios ?? [], existing, b.options) : checkRows(pickTables(u, b.table), b.mapping, existing, b.options);
+    const count = (st: string) => rows.filter((r) => r.status === st).length;
+    const ok = rows.filter((r) => r.scenario && r.status !== 'duplicate');
+    const types = new Map<string, number>();
+    for (const r of ok) types.set(r.testType || 'not set', (types.get(r.testType || 'not set') ?? 0) + 1);
+    const missing = u.read.kind === 'tables' ? REQUIRED.filter((f) => !b.mapping[f]) : [];
+    res.json({
+      summary: {
+        rows: rows.length, valid: ok.length, new: count('new'), update: count('update'), unchanged: count('unchanged'), duplicate: count('duplicate'), invalid: count('invalid'),
+        willImport: count('new') + (b.options.updateExisting ? count('update') : 0),
+      },
+      insights: {
+        modules: new Set(ok.map((r) => r.module)).size, types: Object.fromEntries(types), missingRequired: missing,
+        alreadyInApp: count('update') + count('unchanged'), duplicatesInFile: count('duplicate'),
+      },
+      records: rows.slice(0, 1000).map(({ scenario, ...r }) => r),
+    });
+  });
+
+  app.post('/api/apps/:id/import/commit', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    const id = appId(req);
+    const b = z.object({ token: z.string().max(60), table: z.union([z.number().int().min(0), z.literal('all')]).default(0), mapping: mappingSchema.default({}), options: wizOpts }).parse(req.body ?? {});
+    const u = getUpload(res, id, b.token);
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError('A run or job of this application is going or waiting. Import once it has finished.');
+    const existing = await existingHashes(tenantId, id);
+    const rows = u.read.kind === 'text' ? scenariosFromText(u.read.textScenarios ?? [], existing, b.options) : checkRows(pickTables(u, b.table), b.mapping, existing, b.options);
+    const dup = rows.filter((r) => r.status === 'duplicate');
+    if (dup.length && !b.options.skipDuplicates) throw new ConflictError(`${dup.length} row(s) repeat an ID that appears earlier in the file (${dup.slice(0, 5).map((r) => r.id).join(', ')}). Fix the file or tick "Skip duplicate IDs".`);
+    const take = rows.filter((r) => r.scenario && (r.status === 'new' || (r.status === 'update' && b.options.updateExisting)));
+    const skipped = rows.filter((r) => !take.includes(r) && r.status !== 'unchanged').map((r) => ({
+      row: r.row, table: r.table, id: r.id,
+      reason: r.status === 'update' ? 'Already in the application; "Update existing" was off' : r.issues.join('; ') || 'Skipped',
+    }));
+    // Cases whose wording is unchanged still refresh priority, type and tags.
+    const refresh = rows.filter((r) => r.scenario && r.status === 'unchanged');
+    const sum = await scenarioStore.importScenarios(id, [...take, ...refresh].map((r) => r.scenario!), { by: me(res).email });
+    uploads.delete(b.token);
+    res.json({ added: sum.added.length, updated: sum.changed.length, unchanged: sum.unchanged, skipped: skipped.length, failed: 0, skippedRows: skipped.slice(0, 500), file: u.fileName, addedIds: sum.added.slice(0, 1000), updatedIds: sum.changed.slice(0, 1000) });
+  });
+
+  // Suggests a mapping with the AI, from the headers and a few cells (cut short) of the chosen table.
+  app.post('/api/apps/:id/import/ai-map', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Auto-detect still works without it.');
+    const b = z.object({ token: z.string().max(60), table: z.number().int().min(0).default(0) }).parse(req.body ?? {});
+    const u = getUpload(res, appId(req), b.token);
+    const t = u.read.tables[b.table];
+    if (!t) throw new NotFoundError('Table not found.');
+    const sample = t.rows.slice(0, 3).map((r) => r.map((c) => (SECRET_LIKE.test(c) ? '***' : c.slice(0, 60))));
+    const llm = e.makeLlm();
+    const r = await llm.complete({
+      system: 'You map spreadsheet columns to test-case fields. Answer with one JSON object and nothing else.',
+      messages: [{ role: 'user', content: `Fields: ${FIELDS.join(', ')} (testData = input values; preconditions = setup that must be true first; expected = expected result).\nColumns: ${JSON.stringify(t.header)}\nFirst rows: ${JSON.stringify(sample)}\nReturn {"field": "exact column name"} for each field that has a matching column. Leave out fields with no column. Use each column once.` }],
+      maxTokens: 400,
+    });
+    const m = /\{[\s\S]*\}/.exec(r.text);
+    let parsed: Record<string, unknown> = {};
+    try { parsed = m ? JSON.parse(m[0]) : {}; } catch { parsed = {}; }
+    const mapping: Mapping = {};
+    for (const f of FIELDS) { const v = parsed[f]; if (typeof v === 'string' && t.header.includes(v)) mapping[f] = v; }
+    res.json({ mapping, model: llm.model, tokens: { input: r.inputTokens, output: r.outputTokens } });
+  });
+
+  app.post('/api/import-mappings', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId } = stores(res);
+    const b = z.object({ name: z.string().trim().min(2).max(60), header: z.array(z.string().max(200)).max(200).default([]), mapping: mappingSchema }).parse(req.body ?? {});
+    await db.query(
+      `INSERT INTO import_mappings (tenant_id, name, header_sig, mapping, created_by) VALUES ($1,$2,$3,$4::jsonb,$5)
+       ON CONFLICT (tenant_id, name) DO UPDATE SET header_sig = EXCLUDED.header_sig, mapping = EXCLUDED.mapping`,
+      [tenantId, b.name, headerSignature(b.header), JSON.stringify(b.mapping), me(res).email]);
+    res.json({ ok: true });
+  });
+  app.delete('/api/import-mappings/:mid', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId } = stores(res);
+    await db.query('DELETE FROM import_mappings WHERE tenant_id = $1 AND id = $2', [tenantId, z.string().uuid().parse(req.params.mid)]);
+    res.json({ ok: true });
+  });
+
   app.post('/api/apps/:id/import', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
     const { tenantId, registry } = stores(res);
     const id = appId(req);

@@ -3,7 +3,7 @@ import JSZip from 'jszip';
 import { readFile } from 'node:fs/promises';
 import { findColumns, normalizeSpace, rowsToScenarios, type ParseResult, type ParsedScenario } from './types.js';
 
-const cellText = (v: ExcelJS.CellValue): string => {
+export const cellText = (v: ExcelJS.CellValue): string => {
   if (v == null) return '';
   if (typeof v === 'object') {
     if ('richText' in v) return v.richText.map((r) => r.text).join('');
@@ -14,8 +14,8 @@ const cellText = (v: ExcelJS.CellValue): string => {
   return String(v);
 };
 
-/** Reads each worksheet that has ID, Steps and Expected columns. The sheet name is the section. */
-export async function parseXlsx(path: string): Promise<ParseResult> {
+/** Opens a workbook, working around files whose internal links exceljs cannot follow. */
+export async function loadWorkbook(path: string): Promise<ExcelJS.Workbook> {
   const wb = new ExcelJS.Workbook();
   try {
     await wb.xlsx.readFile(path);
@@ -37,6 +37,12 @@ export async function parseXlsx(path: string): Promise<ParseResult> {
     }
     await wb.xlsx.load((await zip.generateAsync({ type: 'nodebuffer' })) as any);
   }
+  return wb;
+}
+
+/** Reads each worksheet that has ID, Steps and Expected columns. The sheet name is the section. */
+export async function parseXlsx(path: string): Promise<ParseResult> {
+  const wb = await loadWorkbook(path);
   const warnings: string[] = [];
   const scenarios: ParsedScenario[] = [];
   for (const ws of wb.worksheets) {
