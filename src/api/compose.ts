@@ -42,10 +42,12 @@ export function composeDashboard(o: ComposeOptions) {
   const hosts = new Set<string>([publicHost]);
   for (const h of (config.QA_ALLOWED_HOSTS ?? '').split(',')) if (h.trim()) hosts.add(h.trim().toLowerCase());
   // A real host name does not include the port on https (443); when the address is local, accept both spellings.
-  if (!config.QA_PUBLIC_URL) {
-    hosts.add(`127.0.0.1:${o.port}`);
-    hosts.add(`localhost:${o.port}`);
-  }
+  hosts.add(`127.0.0.1:${o.port}`);
+  hosts.add(`localhost:${o.port}`);
+  // The backend's own address. The separate dashboard site forwards requests here under this name.
+  // Render tells every service its own host name.
+  const own = process.env.RENDER_EXTERNAL_HOSTNAME?.trim().toLowerCase();
+  if (own) hosts.add(own);
 
   const mailer: Mailer =
     o.mailer ??
