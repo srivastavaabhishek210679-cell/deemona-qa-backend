@@ -15,6 +15,30 @@ export interface StoredScenario {
   tags?: string[];
   origin?: 'import' | 'manual';
   updatedAt?: string;
+  createdAt?: string;
+  /** Steps as rows, when a person wrote them in the dashboard. */
+  stepRows?: StepRow[] | null;
+}
+
+export interface StepRow { action: string; data: string; expected: string }
+
+/** The steps text the compiler reads, built from rows. */
+export function stepsFromRows(rows: StepRow[]): string {
+  return rows
+    .map((r, i) => `${i + 1}. ${r.action.trim().replace(/\.?$/, '.')}${r.data.trim() ? ` Test data: ${r.data.trim()}.` : ''}${r.expected.trim() ? ` Expected: ${r.expected.trim().replace(/\.?$/, '.')}` : ''}`)
+    .join(' ');
+}
+
+export interface Revision {
+  id: string;
+  title: string;
+  section: string;
+  steps: string;
+  expected: string;
+  stepRows: StepRow[] | null;
+  sourceHash: string;
+  proposedBy: string;
+  at: string;
 }
 
 export interface CaseInput {
@@ -22,6 +46,7 @@ export interface CaseInput {
   section: string;
   steps: string;
   expected: string;
+  stepRows?: StepRow[] | null;
   priority?: Priority;
   testType?: TestType;
   tags?: string[];
@@ -64,6 +89,13 @@ const fromRow = (r: any): StoredScenario => ({
   tags: r.tags ?? [],
   origin: r.origin ?? 'import',
   updatedAt: new Date(r.updated_at ?? r.created_at ?? Date.now()).toISOString(),
+  createdAt: new Date(r.created_at ?? Date.now()).toISOString(),
+  stepRows: r.step_rows ?? null,
+});
+
+const revFromRow = (r: any): Revision => ({
+  id: r.id, title: r.title, section: r.section, steps: r.steps, expected: r.expected, stepRows: r.step_rows ?? null,
+  sourceHash: r.source_hash, proposedBy: r.proposed_by, at: new Date(r.created_at).toISOString(),
 });
 
 type Tx = { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> };
@@ -160,6 +192,7 @@ export class ScenarioStore {
   }
 
   private build(id: string, input: CaseInput): ParsedScenario {
+    if (input.stepRows && input.stepRows.length) input = { ...input, steps: stepsFromRows(input.stepRows) };
     const sc = makeScenario(id, input.section, input.steps, input.expected, extractDependencies(`${input.steps} ${input.expected}`, id), input.title);
     return sc;
   }
@@ -171,10 +204,10 @@ export class ScenarioStore {
       if (exists.rows[0]) throw new CaseExistsError(`A case with ID ${id} already exists in this application.`);
       const sc = this.build(id, input);
       await t.query(
-        `INSERT INTO scenarios (tenant_id, application_id, external_id, section, title, steps, expected, depends_on, source_hash, priority, test_type, tags, origin)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'manual')`,
+        `INSERT INTO scenarios (tenant_id, application_id, external_id, section, title, steps, expected, depends_on, source_hash, priority, test_type, tags, origin, step_rows)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'manual',$13::jsonb)`,
         [this.tenantId, applicationId, id, sc.section, sc.title, JSON.stringify(sc.steps), sc.expected, sc.dependsOn, sc.sourceHash,
-          input.priority ?? 'medium', input.testType ?? 'functional', input.tags ?? []],
+          input.priority ?? 'medium', input.testType ?? 'functional', input.tags ?? [], input.stepRows ? JSON.stringify(input.stepRows) : null],
       );
       await this.addVersion(t, applicationId, id, change, by);
       return fromRow((await t.query('SELECT * FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id])).rows[0]);
@@ -185,23 +218,45 @@ export class ScenarioStore {
    * Edits a case. Changing the steps or expected result changes its wording hash, so its current
    * test no longer applies and the case needs a new test (written, reviewed and approved again).
    */
-  async update(applicationId: string, id: string, patch: Partial<CaseInput>, by: string): Promise<{ scenario: StoredScenario; wordingChanged: boolean }> {
+  async update(
+    applicationId: string,
+    id: string,
+    patch: Partial<CaseInput>,
+    by: string,
+    opts: { protectApproved?: boolean } = {},
+  ): Promise<{ scenario: StoredScenario; wordingChanged: boolean; revision?: Revision }> {
     return this.db.tx(async (t) => {
       const cur = (await t.query('SELECT * FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id])).rows[0];
       if (!cur) throw new Error('Case not found.');
       const c = fromRow(cur);
-      const next = { title: patch.title ?? c.title, section: patch.section ?? c.section, steps: patch.steps ?? c.steps, expected: patch.expected ?? c.expected };
+      const rows = patch.stepRows !== undefined ? patch.stepRows : patch.steps !== undefined ? null : c.stepRows ?? null;
+      const next = { title: patch.title ?? c.title, section: patch.section ?? c.section, steps: patch.steps ?? c.steps, expected: patch.expected ?? c.expected, stepRows: rows };
       const sc = this.build(id, next);
+      if (opts.protectApproved && sc.sourceHash !== c.sourceHash) {
+        // The approved version stays as it is and keeps running. The new wording waits as a revision.
+        await t.query(`UPDATE case_revisions SET status = 'superseded', decided_at = now(), decided_by = $4
+                        WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND status = 'pending'`, [this.tenantId, applicationId, id, by]);
+        const rv = (await t.query(
+          `INSERT INTO case_revisions (tenant_id, application_id, external_id, title, section, steps, expected, step_rows, source_hash, proposed_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10) RETURNING *`,
+          [this.tenantId, applicationId, id, sc.title, sc.section, sc.steps, sc.expected, rows ? JSON.stringify(rows) : null, sc.sourceHash, by],
+        )).rows[0];
+        // Fields that do not change the wording still apply at once.
+        await t.query(`UPDATE scenarios SET priority = $4, test_type = $5, tags = $6, updated_at = now() WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`,
+          [this.tenantId, applicationId, id, patch.priority ?? c.priority ?? 'medium', patch.testType ?? c.testType ?? 'functional', patch.tags ?? c.tags ?? []]);
+        return { scenario: c, wordingChanged: false, revision: revFromRow(rv) };
+      }
       const nextPrio = patch.priority ?? c.priority ?? 'medium', nextType = patch.testType ?? c.testType ?? 'functional', nextTags = patch.tags ?? c.tags ?? [];
       const same = sc.title === c.title && sc.section === c.section && sc.sourceHash === c.sourceHash && sc.expected === c.expected
+        && JSON.stringify(rows ?? null) === JSON.stringify(c.stepRows ?? null)
         && nextPrio === c.priority && nextType === c.testType && JSON.stringify(nextTags) === JSON.stringify(c.tags ?? []);
       if (same) return { scenario: c, wordingChanged: false };
       await t.query(
         `UPDATE scenarios SET title = $4, section = $5, steps = $6::jsonb, expected = $7, depends_on = $8, source_hash = $9,
-                priority = $10, test_type = $11, tags = $12, updated_at = now()
+                priority = $10, test_type = $11, tags = $12, step_rows = $13::jsonb, updated_at = now()
           WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`,
         [this.tenantId, applicationId, id, sc.title, sc.section, JSON.stringify(sc.steps), sc.expected, sc.dependsOn, sc.sourceHash,
-          patch.priority ?? c.priority ?? 'medium', patch.testType ?? c.testType ?? 'functional', patch.tags ?? c.tags ?? []],
+          patch.priority ?? c.priority ?? 'medium', patch.testType ?? c.testType ?? 'functional', patch.tags ?? c.tags ?? [], rows ? JSON.stringify(rows) : null],
       );
       await this.addVersion(t, applicationId, id, 'edited', by);
       const row = (await t.query('SELECT * FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id])).rows[0];
@@ -240,5 +295,42 @@ export class ScenarioStore {
       version: r.version, change: r.change, changedBy: r.changed_by, title: r.title, section: r.section, steps: r.steps, expected: r.expected,
       priority: r.priority, testType: r.test_type, tags: r.tags ?? [], sourceHash: r.source_hash, at: new Date(r.created_at).toISOString(),
     }));
+  }
+
+  async pendingRevision(applicationId: string, id: string): Promise<Revision | undefined> {
+    const { rows } = await this.db.query(
+      `SELECT * FROM case_revisions WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
+      [this.tenantId, applicationId, id],
+    );
+    return rows[0] ? revFromRow(rows[0]) : undefined;
+  }
+
+  /** The case as the revision would make it, for writing its test before it is approved. */
+  asScenario(c: StoredScenario, r: Revision): StoredScenario {
+    return { ...c, title: r.title, section: r.section, steps: r.steps, expected: r.expected, stepRows: r.stepRows, sourceHash: r.sourceHash };
+  }
+
+  /**
+   * Approves a revision: the case takes the new wording. When the revision's own test is approved in the
+   * same step (approveTest), that test becomes the one that runs; otherwise the case has no test until one
+   * is written and approved.
+   */
+  async decideRevision(applicationId: string, id: string, revisionId: string, decision: 'approved' | 'rejected', by: string,
+    approveTest: (t: Tx, hash: string) => Promise<void>): Promise<void> {
+    await this.db.tx(async (t) => {
+      const r = (await t.query(`SELECT * FROM case_revisions WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND id = $4 AND status = 'pending'`,
+        [this.tenantId, applicationId, id, revisionId])).rows[0];
+      if (!r) throw new Error('This change was already decided or replaced. Reload the case.');
+      await t.query(`UPDATE case_revisions SET status = $2, decided_by = $3, decided_at = now() WHERE id = $1`, [revisionId, decision, by]);
+      if (decision === 'rejected') return;
+      const rv = revFromRow(r);
+      await t.query(
+        `UPDATE scenarios SET title = $4, section = $5, steps = $6::jsonb, expected = $7, source_hash = $8, step_rows = $9::jsonb, updated_at = now()
+          WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`,
+        [this.tenantId, applicationId, id, rv.title, rv.section, JSON.stringify(rv.steps), rv.expected, rv.sourceHash, rv.stepRows ? JSON.stringify(rv.stepRows) : null],
+      );
+      await approveTest(t, rv.sourceHash);
+      await this.addVersion(t, applicationId, id, 'change approved', by);
+    });
   }
 }

@@ -256,3 +256,18 @@ describe('screenshots kept in the database', () => {
     expect(await sb.approve('C-1', 'home')).toBe(false);
   });
 });
+
+maybe('step reporting', () => {
+  it('records each reported step and which one failed', async () => {
+    executor = make({
+      'S-1': "await step('1. Open the page', async () => { await page.goto('/'); });\nawait step('2. Check the title', async () => { await expect(page).toHaveTitle(/never-this-title/, { timeout: 500 }); });\nawait step('3. Not reached', async () => {});",
+      'S-2': "await step('1. Open', async () => { await page.goto('/'); });\nexpect(1).toBe(1);",
+    });
+    const bad = await executor.execute(spec('S-1'), sig);
+    expect(bad.status).toBe('fail');
+    expect(bad.steps!.map((s) => s.status)).toEqual(['pass', 'fail']);
+    expect(bad.steps![1]!.error).toMatch(/never-this-title/);
+    const ok = await executor.execute(spec('S-2'), sig);
+    expect(ok.steps).toEqual([expect.objectContaining({ title: '1. Open', status: 'pass' })]);
+  });
+});

@@ -361,3 +361,53 @@ describe('test case repository', () => {
     expect((await post(base + '/cases/delete', { ids: ['TC-NEW-001', 'TC-NEW-002'] }).expect(200)).body.deleted).toBe(2);
   });
 });
+
+describe('test case details and approval', () => {
+  const H = (r: any) => r.set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1');
+  it('keeps an approved case and its test until a change is approved with its new test', async () => {
+    const base = '/api/apps/' + appId;
+    const compiled = new CompiledTestStore(db, tenantId);
+    await H(request(dash).post(base + '/cases')).send({ id: 'DET-001', title: 'Sign in', section: 'Auth', stepRows: [{ action: 'Open the sign-in page', data: '', expected: 'The form shows' }, { action: 'Sign in', data: 'owner account', expected: '' }], expected: 'The dashboard opens.' }).expect(201);
+    let d = (await H(request(dash).get(base + '/cases/DET-001')).expect(200)).body;
+    expect(d.stepRows).toHaveLength(2);
+    expect(d.steps).toContain('1. Open the sign-in page. Expected: The form shows.');
+    const s0 = await new ScenarioStore(db, tenantId).get(appId, 'DET-001');
+    await compiled.save(appId, { scenarioId: 'DET-001', sourceHash: s0!.sourceHash, code: "await login('A-owner');", model: 'human', attempts: 1 });
+    await compiled.setStatus(appId, ['DET-001'], 'approved', 'lead@x.test');
+    // Changing the wording of an approved case makes a revision; the approved version stays.
+    let r = await H(request(dash).patch(base + '/cases/DET-001')).send({ expected: 'The dashboard opens with the user name.', priority: 'high' }).expect(200);
+    expect(r.body.revision).toBeTruthy();
+    d = (await H(request(dash).get(base + '/cases/DET-001')).expect(200)).body;
+    expect(d.state).toBe('approved');
+    expect(d.expected).toBe('The dashboard opens.');
+    expect(d.priority).toBe('high');
+    expect(d.revision.expected).toBe('The dashboard opens with the user name.');
+    expect(d.approval.by).toBe('lead@x.test');
+    // Approving with a test needs the test first.
+    await H(request(dash).post(base + '/cases/DET-001/revision')).send({ revisionId: d.revision.id, decision: 'approve' }).expect(409);
+    await compiled.save(appId, { scenarioId: 'DET-001', sourceHash: d.revision.sourceHash, code: "await login('A-owner'); await expect(page).toHaveURL(/x/);", model: 'human', attempts: 1 });
+    d = (await H(request(dash).get(base + '/cases/DET-001')).expect(200)).body;
+    expect(d.revision.test.code).toContain('toHaveURL');
+    expect(d.state).toBe('approved');
+    await H(request(dash).post(base + '/cases/DET-001/revision')).send({ revisionId: d.revision.id, decision: 'approve' }).expect(200);
+    d = (await H(request(dash).get(base + '/cases/DET-001')).expect(200)).body;
+    expect(d.expected).toBe('The dashboard opens with the user name.');
+    expect(d.state).toBe('approved');
+    expect(d.code).toContain('toHaveURL');
+    expect(d.revision).toBeNull();
+    // Comments and attachments.
+    await H(request(dash).post(base + '/cases/DET-001/comments')).send({ body: 'Looks good' }).expect(201);
+    const cm = (await H(request(dash).get(base + '/cases/DET-001/comments')).expect(200)).body.comments;
+    expect(cm[0]).toMatchObject({ body: 'Looks good', mine: true });
+    await H(request(dash).post(base + '/cases/DET-001/attachments')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'evil.html').send(Buffer.from('<script>')).expect(400);
+    const up = await H(request(dash).post(base + '/cases/DET-001/attachments')).set('Content-Type', 'application/octet-stream').set('X-File-Name', 'proof.png').send(Buffer.from([137, 80, 78, 71])).expect(201);
+    const dl = await H(request(dash).get(base + '/cases/DET-001/attachments/' + up.body.id)).expect(200);
+    expect(dl.headers['content-disposition']).toMatch(/attachment/);
+    d = (await H(request(dash).get(base + '/cases/DET-001')).expect(200)).body;
+    expect(d.attachments).toHaveLength(1);
+    expect(d.comments).toBe(1);
+    const other = await request(dash).get(base + '/cases/DET-001/comments').set('Host', HOST).set('Cookie', otherCookie);
+    expect(other.status).toBe(404);
+    await H(request(dash).post(base + '/cases/delete')).send({ ids: ['DET-001'] }).expect(200);
+  });
+});

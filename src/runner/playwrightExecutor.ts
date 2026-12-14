@@ -10,7 +10,7 @@ import {
   type Page,
   expect as pwExpect,
 } from '@playwright/test';
-import type { EvidenceItem, ExecResult, Executor, ScenarioSpec } from '../orchestrator/orchestrator.js';
+import type { EvidenceItem, ExecResult, Executor, ScenarioSpec, StepResult } from '../orchestrator/orchestrator.js';
 import type { Inbox } from '../inbox/resendInbox.js';
 import { MissingInbox } from '../inbox/resendInbox.js';
 import type { LoginRecipe, TestLogin } from '../registry/service.js';
@@ -45,6 +45,8 @@ export interface CompiledTestContext {
   apiLogin(label: string, opts?: { header?: string; prefix?: string }): Promise<APIRequestContext>;
   /** Compare a screenshot with the approved baseline. The first run only captures one. */
   visual(name: string, opts?: VisualOptions): Promise<void>;
+  /** Report one step of the case, e.g. await step('1. Open the sign-in page', async () => { ... }). */
+  step<T>(title: string, fn: () => Promise<T>): Promise<T>;
 }
 
 export type CompiledTest = (ctx: CompiledTestContext) => Promise<void>;
@@ -236,6 +238,7 @@ export class PlaywrightExecutor implements Executor {
 
     const apiContexts: APIRequestContext[] = [];
     const evidence: EvidenceItem[] = [];
+    const steps: StepResult[] = [];
     let status: ExecResult['status'] = 'pass';
     let message = '';
 
@@ -268,6 +271,21 @@ export class PlaywrightExecutor implements Executor {
           return api;
         },
         visual: (name, o) => this.visualCheck(spec.id, page, name, o ?? {}),
+        step: async <T>(title: string, fn: () => Promise<T>): Promise<T> => {
+          const s0 = Date.now();
+          const entry: StepResult = { title: redact(String(title), 200), status: 'pass', ms: 0 };
+          steps.push(entry);
+          try {
+            const out = await fn();
+            entry.ms = Date.now() - s0;
+            return out;
+          } catch (e) {
+            entry.ms = Date.now() - s0;
+            entry.status = 'fail';
+            if (!(e instanceof NeedsReview)) entry.error = redact(e instanceof Error ? e.message : String(e), 500);
+            throw e;
+          }
+        },
       });
       // Let late requests and scripts finish so the outcome does not depend on timing.
       await page
@@ -319,7 +337,7 @@ export class PlaywrightExecutor implements Executor {
     if (failedRequests.length && status !== 'pass') {
       evidence.push({ kind: 'network', detail: failedRequests.slice(0, 30).join('\n') });
     }
-    return { status, message, evidence };
+    return { status, message, evidence, steps: steps.length ? steps : undefined };
   }
 }
 

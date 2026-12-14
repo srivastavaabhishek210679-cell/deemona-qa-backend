@@ -342,6 +342,62 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX scenario_versions_case ON scenario_versions (application_id, external_id);
     `,
   },
+  {
+    id: '012_case_details',
+    sql: `
+      -- Steps as rows (action, test data, expected) when a person writes them in the dashboard.
+      ALTER TABLE scenarios ADD COLUMN step_rows jsonb;
+      -- What each reported step of a test did in a run: [{title, status, ms, error}].
+      ALTER TABLE run_results ADD COLUMN steps jsonb;
+
+      -- A change to an approved case's wording. The approved version keeps running until a
+      -- person approves the change (with or without its new test).
+      CREATE TABLE case_revisions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        external_id text NOT NULL,
+        title text NOT NULL,
+        section text NOT NULL DEFAULT '',
+        steps text NOT NULL,
+        expected text NOT NULL,
+        step_rows jsonb,
+        source_hash text NOT NULL,
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','superseded')),
+        proposed_by text NOT NULL DEFAULT '',
+        decided_by text,
+        decided_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX case_revisions_case ON case_revisions (application_id, external_id, status);
+
+      CREATE TABLE case_attachments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        external_id text NOT NULL,
+        name text NOT NULL,
+        mime text NOT NULL,
+        size integer NOT NULL,
+        data bytea NOT NULL,
+        uploaded_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX case_attachments_case ON case_attachments (application_id, external_id);
+
+      CREATE TABLE case_comments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        external_id text NOT NULL,
+        author text NOT NULL,
+        author_name text NOT NULL DEFAULT '',
+        body text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX case_comments_case ON case_comments (application_id, external_id);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

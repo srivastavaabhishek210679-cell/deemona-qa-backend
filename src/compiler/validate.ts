@@ -11,7 +11,7 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as
 ) => (...args: unknown[]) => Promise<unknown>;
 
 export const CONTEXT_NAMES = [
-  'page', 'context', 'request', 'baseUrl', 'logins', 'login', 'apiLogin', 'visual', 'inbox', 'expect', 'needsReview', 'vars', 'signal',
+  'page', 'context', 'request', 'baseUrl', 'logins', 'login', 'apiLogin', 'visual', 'inbox', 'expect', 'needsReview', 'vars', 'signal', 'step',
 ] as const;
 
 const FORBIDDEN = [

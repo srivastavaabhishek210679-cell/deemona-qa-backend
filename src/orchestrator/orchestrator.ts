@@ -27,10 +27,19 @@ export interface EvidenceItem {
   detail?: string;
 }
 
+/** One step a test reported with step('...', async () => {...}). */
+export interface StepResult {
+  title: string;
+  status: 'pass' | 'fail' | 'not_run';
+  ms: number;
+  error?: string;
+}
+
 export interface ExecResult {
   status: 'pass' | 'fail' | 'needs_review';
   message?: string;
   evidence?: EvidenceItem[];
+  steps?: StepResult[];
 }
 
 export interface Executor {
@@ -45,6 +54,7 @@ export interface ScenarioResult {
   message: string;
   durationMs: number;
   evidence: EvidenceItem[];
+  steps?: StepResult[];
 }
 
 export interface ResultSink {
@@ -262,6 +272,7 @@ export class Orchestrator {
         message: res.message ?? '',
         durationMs: Date.now() - t0,
         evidence: res.evidence ?? [],
+        steps: res.steps,
       };
     } catch (err) {
       return {

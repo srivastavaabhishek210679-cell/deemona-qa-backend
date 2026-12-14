@@ -13,6 +13,7 @@ The body runs with these variables already defined:
 - needsReview(text): call when the case says the outcome is "as designed", "blocked or warned", or otherwise needs a person to decide. Perform the steps, then call needsReview("what the app actually did"). This ends the test.
 - vars: object of values prepared before the run (for example seeded customer names). Read-only; may be empty.
 - signal: AbortSignal.
+- step(title, fn): reports one step of the case. Wrap each numbered step of the case in await step('<n>. <the step, shortened>', async () => { ... }), in order, so a person can see which step failed. Put the final expect(...) checks in the last step.
 
 Rules:
 1. Follow the steps in order and finish with expect(...) checks that match the Expected result. Every test must contain at least one expect(...) or needsReview(...).

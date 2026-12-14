@@ -36,13 +36,13 @@ export class RunStore {
         await this.db.tx(async (t) => {
           const { rows } = await t.query<{ id: string }>(
             `INSERT INTO run_results
-               (tenant_id, run_id, scenario_external_id, status, severity, message, duration_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+               (tenant_id, run_id, scenario_external_id, status, severity, message, duration_ms, steps)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
              ON CONFLICT (run_id, scenario_external_id) DO UPDATE
                SET status = EXCLUDED.status, severity = EXCLUDED.severity,
-                   message = EXCLUDED.message, duration_ms = EXCLUDED.duration_ms
+                   message = EXCLUDED.message, duration_ms = EXCLUDED.duration_ms, steps = EXCLUDED.steps
              RETURNING id`,
-            [this.tenantId, runId, r.scenarioId, r.status, r.severity ?? null, r.message, r.durationMs],
+            [this.tenantId, runId, r.scenarioId, r.status, r.severity ?? null, r.message, r.durationMs, r.steps?.length ? JSON.stringify(r.steps) : null],
           );
           const resultId = rows[0]!.id;
           for (const e of r.evidence) {

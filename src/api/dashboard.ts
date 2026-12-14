@@ -521,10 +521,14 @@ export function createDashboard(deps: DashboardDeps) {
 
   // ---- the test case repository: create, edit, duplicate, bulk changes, history, export ----
   const tagList = z.array(z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9._-]{0,29}$/, 'Tags use letters, digits, dot, dash or underscore, up to 30 characters')).max(12);
+  const stepRowsSchema = z.array(z.object({
+    action: z.string().trim().min(2).max(500), data: z.string().trim().max(300).default(''), expected: z.string().trim().max(500).default(''),
+  })).min(1).max(50);
   const caseFields = z.object({
     title: z.string().trim().min(3).max(120),
     section: z.string().trim().max(80).default('General'),
-    steps: z.string().trim().min(5).max(6000),
+    steps: z.string().trim().max(6000).default(''),
+    stepRows: stepRowsSchema.optional(),
     expected: z.string().trim().min(3).max(3000),
     priority: z.enum(PRIORITIES).default('medium'),
     testType: z.enum(TEST_TYPES).default('functional'),
@@ -538,6 +542,7 @@ export function createDashboard(deps: DashboardDeps) {
     const id = appId(req);
     await registry.getApplication(id);
     const b = caseFields.extend({ id: newCaseId }).parse(req.body ?? {});
+    if (!b.stepRows?.length && b.steps.length < 5) throw new AuthError('Write the steps.', 400);
     const sc = await wrapExists(() => scenarioStore.create(id, b.id, b, me(res).email));
     res.status(201).json({ id: sc.id });
   });
@@ -551,9 +556,12 @@ export function createDashboard(deps: DashboardDeps) {
     const b = z.object({
       title: z.string().trim().min(3).max(120), section: z.string().trim().max(80), steps: z.string().trim().min(5).max(6000),
       expected: z.string().trim().min(3).max(3000), priority: z.enum(PRIORITIES), testType: z.enum(TEST_TYPES), tags: tagList,
+      stepRows: stepRowsSchema,
     }).partial().parse(req.body ?? {});
-    const r = await scenarioStore.update(id, cid, b, me(res).email);
-    res.json({ id: cid, wordingChanged: r.wordingChanged });
+    // An approved case keeps its approved wording and test; a change to the wording waits for approval.
+    const approved = (await stores(res).compiledStore.currentFor(id)).get(cid)?.status === 'approved';
+    const r = await scenarioStore.update(id, cid, b, me(res).email, { protectApproved: approved });
+    res.json({ id: cid, wordingChanged: r.wordingChanged, revision: r.revision ? { id: r.revision.id } : null });
   });
 
   app.post('/api/apps/:id/cases/:cid/duplicate', need(CAN_APPROVE), async (req, res) => {
@@ -590,7 +598,8 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   app.get('/api/apps/:id/cases/:cid/versions', need(), async (req, res) => {
-    const { scenarioStore } = stores(res);
+    const { scenarioStore, registry } = stores(res);
+    await registry.getApplication(appId(req));
     res.json({ versions: await scenarioStore.versions(appId(req), caseId.parse(req.params.cid)) });
   });
 
@@ -639,7 +648,8 @@ export function createDashboard(deps: DashboardDeps) {
     const { tenantId, registry, compiledStore, scenarioStore, recordingStore } = stores(res);
     const id = appId(req);
     const cid = caseId.parse(req.params.cid);
-    const scenario = (await scenarioStore.list(id)).find((s) => s.id === cid);
+    const a = await registry.getApplication(id);
+    const scenario = await scenarioStore.get(id, cid);
     if (!scenario) throw new NotFoundError('Case not found.');
     const c = (await compiledStore.currentFor(id)).get(cid);
     const rec = (await recordingStore.all(id)).get(cid);
@@ -647,21 +657,149 @@ export function createDashboard(deps: DashboardDeps) {
     const visuals = await new DbVisualStore(db, tenantId, id).list(cid);
     const history = (
       await db.query(
-        `SELECT rr.status, rr.message, rr.duration_ms, rr.created_at, rr.run_id
-           FROM run_results rr JOIN runs r ON r.id = rr.run_id
-          WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.scenario_external_id = $3 AND rr.status <> 'not_run'
-          ORDER BY rr.created_at DESC LIMIT 10`,
+        `SELECT rr.status, rr.message, rr.duration_ms, rr.created_at, rr.run_id, rr.steps, r.trigger, r.seq
+           FROM run_results rr
+           JOIN (SELECT id, trigger, ROW_NUMBER() OVER (ORDER BY created_at ASC, id) AS seq FROM runs WHERE tenant_id = $1) r ON r.id = rr.run_id
+           JOIN runs rx ON rx.id = rr.run_id
+          WHERE rr.tenant_id = $1 AND rx.application_id = $2 AND rr.scenario_external_id = $3 AND rr.status <> 'not_run'
+          ORDER BY rr.created_at DESC LIMIT 50`,
         [tenantId, id, cid],
       )
     ).rows as any[];
+    // The test that runs today, and who approved it.
+    const approvedRow = c && c.status === 'approved'
+      ? ((await db.query(`SELECT approved_by, approved_at, created_at FROM compiled_tests WHERE tenant_id = $1 AND application_id = $2 AND scenario_external_id = $3 AND source_hash = $4`,
+        [tenantId, id, cid, c.sourceHash])).rows[0] as any)
+      : null;
+    const firstVersion = (await db.query(`SELECT changed_by, created_at FROM scenario_versions WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 ORDER BY version ASC LIMIT 1`,
+      [tenantId, id, cid])).rows[0] as any;
+    const revision = await scenarioStore.pendingRevision(id, cid);
+    // A revision's own test, once written, waits next to it for review.
+    const revTest = revision
+      ? ((await db.query(`SELECT code, model, attempts, note, kind, status FROM compiled_tests WHERE tenant_id = $1 AND application_id = $2 AND scenario_external_id = $3 AND source_hash = $4`,
+        [tenantId, id, cid, revision.sourceHash])).rows[0] as any)
+      : null;
+    const counts = (await db.query(`SELECT count(*) FILTER (WHERE rr.status = 'pass')::int AS p, count(*)::int AS n FROM run_results rr JOIN runs r ON r.id = rr.run_id
+        WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.scenario_external_id = $3 AND rr.status <> 'not_run'`, [tenantId, id, cid])).rows[0] as any;
+    const attachments = (await db.query(`SELECT id, name, mime, size, uploaded_by, created_at FROM case_attachments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 ORDER BY created_at`,
+      [tenantId, id, cid])).rows as any[];
+    const comments = Number((await db.query(`SELECT count(*)::int AS n FROM case_comments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [tenantId, id, cid])).rows[0]?.n ?? 0);
+    const passedSinceApproval = approvedRow ? history.some((h) => h.status === 'pass' && new Date(h.created_at) >= new Date(approvedRow.approved_at ?? 0)) : false;
     res.json({
-      id: scenario.id, section: scenario.section, title: scenario.title, steps: scenario.steps, expected: scenario.expected,
+      id: scenario.id, section: scenario.section, title: scenario.title, steps: scenario.steps, expected: scenario.expected, stepRows: scenario.stepRows ?? null,
+      priority: scenario.priority, testType: scenario.testType, tags: scenario.tags, origin: scenario.origin,
+      createdAt: scenario.createdAt, updatedAt: scenario.updatedAt,
+      createdBy: firstVersion?.changed_by || (scenario.origin === 'import' ? 'Imported from a document' : ''),
+      application: { id: a.id, name: a.name, environment: a.environment, status: a.status },
       state: (c ? c.status : 'not_compiled') as CaseState,
       code: c?.code ?? null, model: c?.model ?? null, attempts: c?.attempts ?? null, note: c?.note ?? '', kind: c?.kind ?? null, visuals,
+      approval: approvedRow ? { by: approvedRow.approved_by, at: approvedRow.approved_at ? new Date(approvedRow.approved_at).toISOString() : null, published: passedSinceApproval } : null,
+      revision: revision ? { ...revision, test: revTest ? { code: revTest.code, model: revTest.model, attempts: revTest.attempts, note: revTest.note, kind: revTest.kind } : null } : null,
+      totals: { runs: counts?.n ?? 0, passes: counts?.p ?? 0 },
+      attachments: attachments.map((x) => ({ id: x.id, name: x.name, mime: x.mime, size: x.size, by: x.uploaded_by, at: new Date(x.created_at).toISOString() })),
+      comments,
       repair: proposal && proposal.sourceHash === c?.sourceHash && proposal.oldCode === c?.code ? { id: proposal.id, oldCode: proposal.oldCode, newCode: proposal.newCode, failure: proposal.failure, verified: proposal.verified, note: proposal.note, model: proposal.model, at: proposal.createdAt } : null,
       recording: rec ? { steps: rec.steps, mustProve: rec.mustProve, loginLabel: rec.loginLabel } : null,
-      history: history.map((h) => ({ status: h.status, message: String(h.message).slice(0, 1200), durationMs: h.duration_ms, at: new Date(h.created_at).toISOString(), runId: h.run_id })),
+      history: history.map((h) => ({ status: h.status, message: String(h.message).slice(0, 1200), durationMs: h.duration_ms, at: new Date(h.created_at).toISOString(), runId: h.run_id, run: Number(h.seq), trigger: h.trigger, steps: h.steps ?? null })),
     });
+  });
+
+  // A change to an approved case: approve it (with its new test, or without and write one later) or reject it.
+  app.post('/api/apps/:id/cases/:cid/revision', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore, compiledStore, tenantId } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    const b = z.object({ revisionId: z.string().uuid(), decision: z.enum(['approve', 'approve_without_test', 'reject']) }).parse(req.body ?? {});
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError('A run or job of this application is going or waiting. Decide once it has finished, so the run keeps the version it started with.');
+    const by = me(res).email;
+    if (b.decision === 'approve') {
+      const r = await scenarioStore.pendingRevision(id, cid);
+      if (!r || r.id !== b.revisionId) throw new ConflictError('This change was already decided or replaced. Reload the case.');
+      const t = (await db.query(`SELECT status FROM compiled_tests WHERE tenant_id = $1 AND application_id = $2 AND scenario_external_id = $3 AND source_hash = $4`, [tenantId, id, cid, r.sourceHash])).rows[0] as any;
+      if (!t) throw new ConflictError('The new test for this change has not been written yet. Write it with AI first, or approve the change without a test.');
+    }
+    await scenarioStore.decideRevision(id, cid, b.revisionId, b.decision === 'reject' ? 'rejected' : 'approved', by, async (tx, hash) => {
+      if (b.decision === 'approve') {
+        await tx.query(`UPDATE compiled_tests SET status = 'approved', approved_by = $5, approved_at = now()
+                         WHERE tenant_id = $1 AND application_id = $2 AND scenario_external_id = $3 AND source_hash = $4`, [tenantId, id, cid, hash, by]);
+      }
+    });
+    void compiledStore;
+    res.json({ ok: true });
+  });
+
+  // ---- attachments and comments on a case ----
+  const ATTACH_TYPES: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf',
+    txt: 'text/plain', csv: 'text/csv', json: 'application/json', log: 'text/plain',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', zip: 'application/zip',
+  };
+  const MAX_ATTACH = 5 * 1024 * 1024;
+  app.post('/api/apps/:id/cases/:cid/attachments', need(CAN_RUN), express.raw({ type: 'application/octet-stream', limit: MAX_ATTACH }), async (req, res) => {
+    const { scenarioStore, tenantId } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    if (!(await scenarioStore.get(id, cid))) throw new NotFoundError('Case not found.');
+    let name = '';
+    try { name = decodeURIComponent(String(req.headers['x-file-name'] ?? '')); } catch { name = ''; }
+    name = name.replace(/[\\/\u0000-\u001f]/g, '').trim().slice(0, 120);
+    const ext = (name.split('.').pop() ?? '').toLowerCase();
+    if (!name || !ATTACH_TYPES[ext]) throw new AuthError('Attach images, PDF, text, CSV, JSON, Excel, Word or zip files.', 400);
+    const data = req.body as Buffer;
+    if (!Buffer.isBuffer(data) || !data.length) throw new AuthError('The file is empty.', 400);
+    const n = Number((await db.query(`SELECT count(*)::int AS n FROM case_attachments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [tenantId, id, cid])).rows[0]?.n ?? 0);
+    if (n >= 20) throw new ConflictError('A case can have up to 20 attachments. Remove one first.');
+    const r = await db.query(`INSERT INTO case_attachments (tenant_id, application_id, external_id, name, mime, size, data, uploaded_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [tenantId, id, cid, name, ATTACH_TYPES[ext], data.length, data, me(res).email]);
+    res.status(201).json({ id: (r.rows[0] as any).id });
+  });
+  app.get('/api/apps/:id/cases/:cid/attachments/:aid', need(), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    await registry.getApplication(appId(req));
+    const aid = z.string().uuid().parse(req.params.aid);
+    const r = (await db.query(`SELECT name, mime, data FROM case_attachments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND id = $4`,
+      [tenantId, appId(req), caseId.parse(req.params.cid), aid])).rows[0] as any;
+    if (!r) throw new NotFoundError('Attachment not found.');
+    // Always a download, never shown in the page: a file someone uploaded must not run as part of the dashboard.
+    res.setHeader('Content-Type', r.mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_')}"`);
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.send(Buffer.from(r.data));
+  });
+  app.delete('/api/apps/:id/cases/:cid/attachments/:aid', need(CAN_RUN), async (req, res) => {
+    const { tenantId } = stores(res);
+    const u = me(res);
+    const r = await db.query(`DELETE FROM case_attachments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND id = $4 AND (uploaded_by = $5 OR $6) RETURNING id`,
+      [tenantId, appId(req), caseId.parse(req.params.cid), z.string().uuid().parse(req.params.aid), u.email, CAN_APPROVE.includes(u.role)]);
+    if (!r.rows[0]) throw new NotFoundError('Attachment not found, or it is not yours to remove.');
+    res.json({ ok: true });
+  });
+  app.get('/api/apps/:id/cases/:cid/comments', need(), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    await registry.getApplication(appId(req));
+    const rows = (await db.query(`SELECT id, author, author_name, body, created_at FROM case_comments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 ORDER BY created_at`,
+      [tenantId, appId(req), caseId.parse(req.params.cid)])).rows as any[];
+    res.json({ comments: rows.map((r) => ({ id: r.id, author: r.author, name: r.author_name, body: r.body, at: new Date(r.created_at).toISOString(), mine: r.author === me(res).email })) });
+  });
+  app.post('/api/apps/:id/cases/:cid/comments', need(), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    if (!(await scenarioStore.get(id, cid))) throw new NotFoundError('Case not found.');
+    const b = z.object({ body: z.string().trim().min(1).max(2000) }).parse(req.body ?? {});
+    const u = me(res);
+    const r = await db.query(`INSERT INTO case_comments (tenant_id, application_id, external_id, author, author_name, body) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [tenantId, id, cid, u.email, u.fullName ?? '', b.body]);
+    res.status(201).json({ id: (r.rows[0] as any).id });
+  });
+  app.delete('/api/apps/:id/cases/:cid/comments/:mid', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const u = me(res);
+    const r = await db.query(`DELETE FROM case_comments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 AND id = $4 AND (author = $5 OR $6) RETURNING id`,
+      [tenantId, appId(req), caseId.parse(req.params.cid), z.string().uuid().parse(req.params.mid), u.email, CAN_MANAGE.includes(u.role)]);
+    if (!r.rows[0]) throw new NotFoundError('Comment not found, or it is not yours to remove.');
+    res.json({ ok: true });
   });
 
   // Approving is a decision about code that will run against a live site, so it only ever works on
@@ -776,7 +914,7 @@ export function createDashboard(deps: DashboardDeps) {
     });
   });
 
-  const compileBody = z.object({ ids: idList.optional(), force: z.boolean().default(false), trial: z.boolean().default(true), kind: z.enum(['browser', 'api', 'visual']).default('browser') });
+  const compileBody = z.object({ ids: idList.optional(), force: z.boolean().default(false), trial: z.boolean().default(true), kind: z.enum(['browser', 'api', 'visual']).default('browser'), revisionOf: caseId.optional() });
   app.post('/api/apps/:id/compile/estimate', need(CAN_APPROVE), async (req, res) => {
     const e = needEngine();
     const body = compileBody.parse(req.body ?? {});

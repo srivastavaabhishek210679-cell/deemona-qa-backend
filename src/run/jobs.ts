@@ -84,11 +84,20 @@ export function estimateCompile(o: {
 
 // ---- compile ---------------------------------------------------------------
 
-export async function planCompile(ids: Ids, e: Engine, opts: { ids?: string[]; force: boolean; trial: boolean; kind?: TestKind }) {
+export async function planCompile(ids: Ids, e: Engine, opts: { ids?: string[]; force: boolean; trial: boolean; kind?: TestKind; revisionOf?: string }) {
   const reg = new TenantRegistry(ids.db, ids.vault, ids.tenantId);
   const app = await reg.getApplication(ids.applicationId);
-  const all = await new ScenarioStore(ids.db, ids.tenantId).list(app.id);
-  const scenarios = selectScenarios(all, opts.ids);
+  const store = new ScenarioStore(ids.db, ids.tenantId);
+  const all = await store.list(app.id);
+  let scenarios = selectScenarios(all, opts.ids);
+  if (opts.revisionOf) {
+    // Write the test for a proposed change; the approved version keeps running meanwhile.
+    const c = all.find((x) => x.id === opts.revisionOf);
+    const r = c ? await store.pendingRevision(app.id, c.id) : undefined;
+    if (!c || !r) throw new Error('There is no change waiting for approval on this case.');
+    scenarios = [store.asScenario(c, r)];
+    opts.force = true;
+  }
   const existing = new Set((await new CompiledTestStore(ids.db, ids.tenantId).currentFor(app.id)).keys());
   const logins = Object.keys(await reg.loadLoginsForRun(app.id));
   const recordings = await new RecordingStore(ids.db, ids.tenantId).all(app.id);
@@ -98,9 +107,11 @@ export async function planCompile(ids: Ids, e: Engine, opts: { ids?: string[]; f
 // Playwright error text carries terminal colour codes; the page cannot show them.
 const stripAnsi = (t: string): string => t.replace(/\u001b\[[0-9;]*m/g, '').replace(/\s+/g, ' ').trim();
 
-export async function runCompileJob(ids: Ids, e: Engine, ctx: JobContext, opts: { ids?: string[]; force: boolean; trial: boolean; kind?: 'browser' | 'api' | 'visual' }): Promise<string> {
+export async function runCompileJob(ids: Ids, e: Engine, ctx: JobContext, opts: { ids?: string[]; force: boolean; trial: boolean; kind?: 'browser' | 'api' | 'visual'; revisionOf?: string }): Promise<string> {
   const reg = new TenantRegistry(ids.db, ids.vault, ids.tenantId);
-  const { app, scenarios, recordings } = await planCompile(ids, e, opts);
+  const planOpts = { ...opts };
+  const { app, scenarios, recordings } = await planCompile(ids, e, planOpts);
+  opts = planOpts;
   const logins = await reg.loadLoginsForRun(app.id);
   const labels = Object.keys(logins);
   if (!labels.length) throw new Error('Save a test login first (Setup tab). Tests sign in with it.');
