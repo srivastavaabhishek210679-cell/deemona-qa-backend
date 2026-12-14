@@ -1,0 +1,29 @@
+# Render Blueprint for the Deemona QA backend.
+# Keys are never stored here: Render asks you for each "sync: false" value when you create the service.
+services:
+  - type: web
+    name: deemona-qa-backend
+    runtime: docker
+    plan: standard            # Chrome needs about 2 GB of memory; smaller plans run out
+    healthCheckPath: /health
+    disk:
+      name: qa-data
+      mountPath: /data        # evidence, reports and recordings survive restarts
+      sizeGB: 5
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: DATABASE_URL     # a Postgres address (Render Postgres or Neon)
+        sync: false
+      - key: QA_MASTER_KEY    # new 32-byte key for this server; back it up
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: QA_INBOX_DOMAIN
+        sync: false
+      - key: QA_MAIL_FROM
+        sync: false
+      - key: QA_PUBLIC_URL    # the FRONTEND's address, e.g. https://qa.deemona.com
+        sync: false

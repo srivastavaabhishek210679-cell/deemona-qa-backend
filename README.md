@@ -205,3 +205,7 @@ This repository is the backend (API, runner, AI, database). The dashboard page i
 - If the backend is reached under its own host name too, add that host to `QA_ALLOWED_HOSTS`.
 - Opening the backend address directly shows a short "backend is running" note, not the dashboard.
 - Deploy both together: a new backend feature usually needs the matching page.
+
+## Hosting on Render
+
+`Dockerfile` and `render.yaml` are included. The container carries Chrome, so the service needs a plan with about 2 GB of memory and a persistent disk (the blueprint asks for both). Create a Blueprint from this repository, type the secret values into Render yourself, then deploy `deemona-qa-frontend` and point its `QA_BACKEND_URL` at this service. Set `QA_PUBLIC_URL` here to the frontend's address. Runs on a server are headless; recording by hand is done on your own computer.
