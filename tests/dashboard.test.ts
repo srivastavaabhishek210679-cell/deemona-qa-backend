@@ -290,6 +290,8 @@ describe('overview', () => {
     const res = await request(dash).get('/api/overview?days=7&offset=330').set('Host', HOST).set('Cookie', cookie).expect(200);
     expect(res.body.days).toBe(7);
     expect(res.body.trend).toHaveLength(7);
+    expect(res.body.summary.runs).toBeGreaterThanOrEqual(1);
+    expect(res.body.summary.results.fail).toBeGreaterThanOrEqual(1);
     const total = res.body.trend.reduce((a: any, d: any) => ({ pass: a.pass + d.pass, fail: a.fail + d.fail }), { pass: 0, fail: 0 });
     expect(total.pass).toBeGreaterThanOrEqual(1);
     expect(total.fail).toBeGreaterThanOrEqual(1);

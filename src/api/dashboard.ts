@@ -932,7 +932,29 @@ export function createDashboard(deps: DashboardDeps) {
       const day = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i)).toISOString().slice(0, 10);
       trend.push({ day, ...(byDay.get(day) ?? { pass: 0, fail: 0 }) });
     }
-    res.json({ days, trend, recent: await recentRuns(tenantId, 6) });
+    // What happened in the range: runs and every kind of result, and what was added.
+    const since = `(now() - make_interval(days => $2))`;
+    const sum = (
+      await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM runs WHERE tenant_id = $1 AND created_at >= ${since}) AS runs,
+           (SELECT count(*)::int FROM applications WHERE tenant_id = $1 AND created_at >= ${since}) AS new_apps,
+           (SELECT count(*)::int FROM scenarios WHERE tenant_id = $1 AND created_at >= ${since}) AS new_cases`,
+        [tenantId, days],
+      )
+    ).rows[0] as any;
+    const res2 = (
+      await db.query(
+        `SELECT status, count(*)::int AS n FROM run_results WHERE tenant_id = $1 AND created_at >= (now() - make_interval(days => $2)) GROUP BY status`,
+        [tenantId, days],
+      )
+    ).rows as { status: string; n: number }[];
+    const results: Record<string, number> = { pass: 0, fail: 0, blocked: 0, needs_review: 0, not_run: 0 };
+    for (const r of res2) results[r.status] = r.n;
+    res.json({
+      days, trend, recent: await recentRuns(tenantId, 6),
+      summary: { runs: sum.runs, newApps: sum.new_apps, newCases: sum.new_cases, results },
+    });
   });
 
   // The full report for one run, the same page "qa run" writes to disk.
