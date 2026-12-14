@@ -1,0 +1,27 @@
+{
+  "steps": [
+    {
+      "name": "sign in",
+      "method": "POST",
+      "path": "/api/auth/login",
+      "body": { "email": "{{cred.A-owner.username}}", "password": "{{cred.A-owner.password}}" },
+      "capture": { "token": "data.token" }
+    },
+    {
+      "name": "customer",
+      "path": "/api/customers",
+      "headers": { "Authorization": "Bearer {{token}}" },
+      "body": { "name": "QA Customer {{uniq}}", "email": "qa-{{uniq}}@example.com" },
+      "okStatus": [201, 409],
+      "capture": { "customerId": "data.id" }
+    },
+    {
+      "name": "overdue invoices of several ages",
+      "path": "/api/invoices",
+      "headers": { "Authorization": "Bearer {{token}}" },
+      "each": [{ "age": 10 }, { "age": 35 }, { "age": 65 }, { "age": 95 }],
+      "body": { "customerId": "{{customerId}}", "dueDate": "{{daysAgo:30}}", "amount": 10000 },
+      "capture": { "invoiceIds": "data.id" }
+    }
+  ]
+}

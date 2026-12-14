@@ -1,0 +1,43 @@
+{
+  "name": "deemona-qa",
+  "version": "1.0.0",
+  "description": "Deemona QA engine: runs scenario documents against registered apps",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "migrate": "tsx scripts/migrate.ts",
+    "bootstrap": "tsx scripts/bootstrap.ts",
+    "qa": "tsx scripts/qa.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@electric-sql/pglite": "^0.6.3",
+    "commander": "^15.1.0",
+    "dotenv": "^18.0.10",
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.1",
+    "express": "^5.3.0",
+    "mammoth": "^1.13.1",
+    "node-html-parser": "^9.0.17",
+    "pdfjs-dist": "^6.5.438",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/supertest": "^7.2.1",
+    "docx": "^9.16.2",
+    "supertest": "^7.3.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module"
+}

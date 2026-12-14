@@ -1,0 +1,899 @@
+import { randomBytes } from 'node:crypto';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { z } from 'zod';
+import { AuthError, type AuthService, type SessionUser } from '../auth/service.js';
+import { RateLimiter } from '../auth/rateLimit.js';
+import { CompiledTestStore } from '../compiler/store.js';
+import { RecordingStore } from '../compiler/recordings.js';
+import type { Vault } from '../crypto/vault.js';
+import type { Db } from '../db/index.js';
+import type { ScenarioResult } from '../orchestrator/orchestrator.js';
+import { loadReport, renderHtml } from '../report/report.js';
+import { ConflictError, NotFoundError, TenantRegistry, type Role } from '../registry/service.js';
+import { parseDocument } from '../docs/index.js';
+import { isPrivateTarget } from './targets.js';
+import type { RunOutcome } from '../run/pipeline.js';
+import { selectScenarios } from '../run/pipeline.js';
+import { Alerter, AlertStore } from '../run/alerts.js';
+import { countPages, planCompile, runCompileJob, runExploreJob, runRecordJob, runRepairJob, PendingRecordings, type Engine } from '../run/jobs.js';
+import { RepairStore } from '../compiler/repair.js';
+import { DbVisualStore, VISUAL_NAME } from '../runner/visual.js';
+import { validateTestCode } from '../compiler/validate.js';
+import { QueueFullError, RunManager, type StartRun } from '../run/manager.js';
+import { describeSchedule, scheduleInput } from '../run/schedule.js';
+import { MAX_SCHEDULES_PER_APP, ScheduleStore, type ScheduleRow } from '../run/scheduleStore.js';
+import { ScenarioStore } from '../scenarios/store.js';
+
+export type { StartRun } from '../run/manager.js';
+
+export interface DashboardDeps {
+  db: Db;
+  vault: Vault;
+  auth: AuthService;
+  /** Supply either the runner (a manager is made from it) or a manager shared with the scheduler. */
+  startRun?: StartRun;
+  manager?: RunManager;
+  /** Sends failure alerts and the test alert. Without it the alert settings can be saved but not tested. */
+  alerter?: Alerter;
+  /** What the compile, map and record buttons use. Without it they answer that this copy cannot do them. */
+  engine?: Engine;
+  /** Most browsers one run may use at once. The Run button offers 1 up to this number. */
+  maxParallel?: number;
+  /** Hosts the browser may use to reach this page. Everything else is refused (DNS-rebinding guard). */
+  allowedHosts?: string[];
+  /** Mark the sign-in cookie Secure (true whenever the public address is https). */
+  secureCookies?: boolean;
+  /** Express "trust proxy" value, e.g. 1 behind Render's proxy, so rate limits see the real visitor address. */
+  trustProxy?: number | boolean;
+  /** Where account emails really go, shown on the sign-in page when links are only printed in the terminal. */
+  mailKind?: 'resend' | 'console' | 'memory';
+  /** Refuse applications on this machine or a private network (set for any hosted copy). */
+  blockPrivateTargets?: boolean;
+  /** Multiplies every attempt limit. Only tests raise it. */
+  rateLimitScale?: number;
+}
+
+const uuid = z.string().uuid();
+const caseId = z.string().min(1).max(60);
+const idList = z.array(caseId).min(1).max(1000);
+
+const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dashboard', 'index.html');
+
+/** The compiled-test state of a case, in words the screen can show. */
+export type CaseState = 'not_compiled' | 'pending_review' | 'approved' | 'rejected';
+
+const COOKIE = 'qa_session';
+const CAN_RUN: Role[] = ['owner', 'admin', 'qa_lead', 'tester'];
+const CAN_APPROVE: Role[] = ['owner', 'admin', 'qa_lead'];
+const CAN_MANAGE: Role[] = ['owner', 'admin'];
+const MAX_DOC_BYTES = 15 * 1024 * 1024;
+const DOC_TYPES: Record<string, (b: Buffer) => boolean> = {
+  '.pdf': (b) => b.subarray(0, 5).toString('latin1') === '%PDF-',
+  '.docx': (b) => b[0] === 0x50 && b[1] === 0x4b,
+  '.xlsx': (b) => b[0] === 0x50 && b[1] === 0x4b,
+  '.md': (b) => !b.subarray(0, 4096).includes(0),
+  '.markdown': (b) => !b.subarray(0, 4096).includes(0),
+};
+const newApp = z.object({
+  name: z.string().trim().min(2).max(80),
+  baseUrl: z.string().trim().max(500).url().refine((u) => /^https?:\/\//i.test(u), 'Use an address starting with http:// or https://'),
+  environment: z.enum(['production', 'staging', 'development', 'other']).default('staging'),
+  stack: z.string().trim().max(200).optional(),
+  loginPath: z.string().trim().max(200).regex(/^\//, 'The sign-in page path must start with /').default('/login'),
+  successUrlContains: z.string().trim().max(200).optional(),
+});
+const loginBody = z.object({
+  label: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/, 'Use letters, digits, dot, dash or underscore, up to 40 characters, e.g. A-owner'),
+  username: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(500),
+});
+
+const email = z.string().trim().min(3).max(254);
+const password = z.string().min(1).max(200);
+const secret = z.string().min(20).max(200);
+
+function readCookie(req: Request, name: string): string | undefined {
+  for (const part of (req.header('cookie') ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return undefined;
+}
+
+/**
+ * The dashboard: pages and a small JSON API over the same stores the command line uses, behind
+ * email-and-password sign-in. Every request is limited to the workspace of the person signed in.
+ */
+export function createDashboard(deps: DashboardDeps) {
+  const { db, vault, auth } = deps;
+  const hosts = new Set((deps.allowedHosts ?? []).map((h) => h.toLowerCase()));
+  const app = express();
+  app.disable('x-powered-by');
+  if (deps.trustProxy !== undefined) app.set('trust proxy', deps.trustProxy);
+  app.use(express.json({ limit: '100kb' }));
+
+  const k = deps.rateLimitScale ?? 1;
+  const loginByAddress = new RateLimiter(30 * k, 15 * 60_000);
+  const loginByEmail = new RateLimiter(8 * k, 15 * 60_000);
+  const forgotByAddress = new RateLimiter(20 * k, 3600_000);
+  const forgotByEmail = new RateLimiter(5 * k, 3600_000);
+  const registerByAddress = new RateLimiter(5 * k, 3600_000);
+  const tokenByAddress = new RateLimiter(30 * k, 3600_000);
+  const tooMany = () => new AuthError('Too many attempts. Please wait a while and try again.', 429);
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Cache-Control', 'no-store');
+    // Only the addresses we were told about (protects against DNS rebinding), and only requests our
+    // own page can make (protects against forged cross-site posts).
+    const host = (req.header('host') ?? '').toLowerCase();
+    if (hosts.size && !hosts.has(host)) {
+      res.status(403).json({ error: 'This address is not allowed.' });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const origin = req.header('origin');
+      let originHost = '';
+      try {
+        originHost = origin ? new URL(origin).host.toLowerCase() : '';
+      } catch {
+        originHost = '?';
+      }
+      if (req.header('x-qa-dashboard') !== '1' || (origin && hosts.size && !hosts.has(originHost))) {
+        res.status(403).json({ error: 'Request refused.' });
+        return;
+      }
+    }
+    next();
+  });
+
+  if (!deps.manager && !deps.startRun) throw new Error('createDashboard needs startRun or manager.');
+  const manager = deps.manager ?? new RunManager(deps.startRun!);
+  const maxParallel = Math.max(1, Math.min(8, deps.maxParallel ?? 4));
+
+  const setCookie = (res: Response, token: string, maxAgeSeconds: number) => {
+    res.append('Set-Cookie', `${COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${deps.secureCookies ? '; Secure' : ''}`);
+  };
+  const clearCookie = (res: Response) => setCookie(res, '', 0);
+
+  const sessionOf = async (req: Request): Promise<{ user: SessionUser; token: string } | null> => {
+    const token = readCookie(req, COOKIE);
+    if (!token || token.length > 200) return null;
+    const user = await auth.resolveSession(token);
+    return user ? { user, token } : null;
+  };
+
+  /** Everything below the sign-in routes needs a signed-in person with one of these roles. */
+  const need = (roles?: Role[]) => async (req: Request, res: Response, next: NextFunction) => {
+    const s = await sessionOf(req);
+    if (!s) {
+      clearCookie(res);
+      res.status(401).json({ error: 'Please sign in.' });
+      return;
+    }
+    if (roles && !roles.includes(s.user.role)) {
+      res.status(403).json({ error: 'Your role does not allow this.' });
+      return;
+    }
+    res.locals.user = s.user;
+    res.locals.token = s.token;
+    next();
+  };
+
+  const me = (res: Response) => res.locals.user as SessionUser;
+  const stores = (res: Response) => {
+    const tenantId = me(res).tenantId;
+    return {
+      tenantId,
+      registry: new TenantRegistry(db, vault, tenantId),
+      compiledStore: new CompiledTestStore(db, tenantId),
+      scenarioStore: new ScenarioStore(db, tenantId),
+      recordingStore: new RecordingStore(db, tenantId),
+      repairStore: new RepairStore(db, tenantId),
+    };
+  };
+  const publicUser = (u: SessionUser) => ({ email: u.email, fullName: u.fullName, role: u.role, workspace: u.workspace, canRun: CAN_RUN.includes(u.role), canApprove: CAN_APPROVE.includes(u.role), canManage: CAN_MANAGE.includes(u.role) });
+
+  // ---- sign-in, sign-up and passwords (no session needed) ----
+  app.get('/auth/config', (_req, res) => {
+    res.json({ allowRegistration: auth.allowRegistration, emailsPrinted: deps.mailKind === 'console' });
+  });
+
+  app.get('/auth/me', async (req, res) => {
+    const s = await sessionOf(req);
+    res.json({ user: s ? publicUser(s.user) : null });
+  });
+
+  app.post('/auth/register', async (req, res) => {
+    if (!registerByAddress.take(req.ip ?? '?')) throw tooMany();
+    const b = z
+      .object({
+        fullName: z.string().max(200), email, companyName: z.string().max(200), designation: z.string().max(200),
+        phone: z.string().max(40).optional(), password, confirmPassword: password, acceptTerms: z.boolean(),
+      })
+      .parse(req.body);
+    if (b.password !== b.confirmPassword) throw new AuthError('The two passwords are different.');
+    await auth.register(b);
+    res.json({ ok: true, message: 'Check your email for a link to confirm your address.' });
+  });
+
+  app.post('/auth/verify', async (req, res) => {
+    if (!tokenByAddress.take(req.ip ?? '?')) throw tooMany();
+    await auth.verifyEmail(z.object({ token: secret }).parse(req.body).token);
+    res.json({ ok: true });
+  });
+
+  app.post('/auth/resend-verification', async (req, res) => {
+    const b = z.object({ email }).parse(req.body);
+    if (!forgotByAddress.take(req.ip ?? '?') || !forgotByEmail.take(b.email.toLowerCase())) throw tooMany();
+    await auth.resendVerification(b.email);
+    res.json({ ok: true, message: 'If that address has an unconfirmed account, we have sent a new link.' });
+  });
+
+  app.post('/auth/login', async (req, res) => {
+    const b = z.object({ email, password }).parse(req.body);
+    const ip = req.ip ?? '?';
+    const key = `${ip}|${b.email.toLowerCase()}`;
+    if (!loginByAddress.take(ip) || !loginByEmail.take(key)) throw tooMany();
+    const r = await auth.login(b.email, b.password);
+    loginByEmail.clear(key);
+    setCookie(res, r.token, r.maxAgeSeconds);
+    res.json({ user: publicUser(r.user) });
+  });
+
+  app.post('/auth/logout', async (req, res) => {
+    const token = readCookie(req, COOKIE);
+    if (token) await auth.logout(token);
+    clearCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.post('/auth/forgot', async (req, res) => {
+    const b = z.object({ email }).parse(req.body);
+    if (!forgotByAddress.take(req.ip ?? '?') || !forgotByEmail.take(b.email.toLowerCase())) throw tooMany();
+    await auth.forgotPassword(b.email);
+    res.json({ ok: true, message: 'If that address has an account, we have emailed a link to reset the password.' });
+  });
+
+  app.post('/auth/reset', async (req, res) => {
+    if (!tokenByAddress.take(req.ip ?? '?')) throw tooMany();
+    const b = z.object({ token: secret, password }).parse(req.body);
+    await auth.resetPassword(b.token, b.password);
+    clearCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.post('/auth/change-password', need(), async (req, res) => {
+    const b = z.object({ current: password, next: password }).parse(req.body);
+    await auth.changePassword(me(res).userId, b.current, b.next, res.locals.token);
+    res.json({ ok: true });
+  });
+
+  // ---- team ----
+  app.get('/api/team', need(), async (_req, res) => {
+    res.json({ members: await auth.team(me(res).tenantId) });
+  });
+
+  app.post('/api/team/invite', need(CAN_MANAGE), async (req, res) => {
+    const b = z.object({ email, role: z.enum(['admin', 'qa_lead', 'tester', 'viewer']) }).parse(req.body);
+    // An admin may not create another admin; only an owner can.
+    if (b.role === 'admin' && me(res).role !== 'owner') throw new AuthError('Only an owner can invite an admin.', 403);
+    await auth.invite(me(res).tenantId, b.email, b.role);
+    res.json({ ok: true });
+  });
+
+  const appId = (req: Request) => uuid.parse(req.params.id);
+
+  app.get('/favicon.ico', (_req, res) => {
+    res.status(204).end();
+  });
+
+  // ---- page ----
+  app.get('/', async (_req, res, next) => {
+    try {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+      let page: string;
+      try {
+        page = await readFile(PAGE, 'utf8');
+      } catch {
+        // The dashboard lives in its own repository (deemona-qa-frontend); this is the backend only.
+        res.type('text').send('Deemona QA backend is running. The dashboard is served by the separate deemona-qa-frontend site.');
+        return;
+      }
+      res.type('html').send(page);
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // ---- applications ----
+  app.get('/api/apps', need(), async (_req, res) => {
+    const { tenantId, registry, compiledStore, scenarioStore, recordingStore } = stores(res);
+    const apps = await registry.listApplications();
+    const out = [];
+    for (const a of apps) {
+      const total = Number(
+        (await db.query('SELECT count(*)::int AS n FROM scenarios WHERE tenant_id = $1 AND application_id = $2', [tenantId, a.id])).rows[0]?.n ?? 0,
+      );
+      const compiled = await compiledStore.currentFor(a.id);
+      const states = { approved: 0, pending_review: 0, rejected: 0 };
+      for (const c of compiled.values()) states[c.status]++;
+      const last = (
+        await db.query(
+          `SELECT id, status, started_at, finished_at, created_at FROM runs
+            WHERE tenant_id = $1 AND application_id = $2 AND status IN ('completed','cancelled','failed')
+            ORDER BY created_at DESC LIMIT 1`,
+          [tenantId, a.id],
+        )
+      ).rows[0] as any;
+      let lastRun = null;
+      if (last) {
+        const counts = (
+          await db.query(`SELECT status, count(*)::int AS n FROM run_results WHERE tenant_id = $1 AND run_id = $2 GROUP BY status`, [tenantId, last.id])
+        ).rows as { status: string; n: number }[];
+        lastRun = {
+          id: last.id,
+          status: last.status,
+          at: new Date(last.finished_at ?? last.created_at).toISOString(),
+          counts: Object.fromEntries(counts.map((c) => [c.status, c.n])),
+        };
+      }
+      // Where each approved test stands by its own latest result, however long ago it ran.
+      const approvedIds = [...compiled.entries()].filter(([, c]) => c.status === 'approved').map(([id]) => id);
+      const latest = approvedIds.length
+        ? ((
+            await db.query(
+              `SELECT DISTINCT ON (rr.scenario_external_id) rr.scenario_external_id AS id, rr.status
+                 FROM run_results rr JOIN runs r ON r.id = rr.run_id
+                WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.status <> 'not_run' AND rr.scenario_external_id = ANY($3)
+                ORDER BY rr.scenario_external_id, rr.created_at DESC`,
+              [tenantId, a.id, approvedIds],
+            )
+          ).rows as { id: string; status: string }[])
+        : [];
+      const health = {
+        failing: latest.filter((x) => x.status === 'fail' || x.status === 'blocked').length,
+        passing: latest.filter((x) => x.status === 'pass').length,
+        neverRun: approvedIds.length - latest.length,
+      };
+      out.push({
+        health,
+        id: a.id, name: a.name, baseUrl: a.baseUrl, environment: a.environment, stack: a.stack,
+        cases: total, ...states, notCompiled: Math.max(0, total - compiled.size), lastRun,
+      });
+    }
+    res.json({ apps: out, active: publicActive(tenantId), maxParallel });
+  });
+
+  // ---- setting up an application ----
+  app.post('/api/apps', need(CAN_APPROVE), async (req, res) => {
+    const { registry } = stores(res);
+    const b = newApp.parse(req.body);
+    if (deps.blockPrivateTargets && isPrivateTarget(b.baseUrl)) {
+      throw new AuthError('This address points at a private or local network, which a hosted QA server cannot test. Use the application\'s public address.', 400);
+    }
+    const created = await registry.createApplication({
+      name: b.name, baseUrl: b.baseUrl, environment: b.environment, stack: b.stack,
+      loginRecipe: { path: b.loginPath, ...(b.successUrlContains ? { successUrlContains: b.successUrlContains } : {}) },
+    });
+    res.status(201).json({ id: created.id, name: created.name });
+  });
+
+  // Test logins: the password goes in, is encrypted at once, and never comes back out.
+  app.get('/api/apps/:id/logins', need(), async (req, res) => {
+    res.json({ logins: (await stores(res).registry.listCredentials(appId(req))).map((c) => ({ label: c.label, createdAt: c.createdAt })) });
+  });
+  app.post('/api/apps/:id/logins', need(CAN_APPROVE), async (req, res) => {
+    const b = loginBody.parse(req.body);
+    const meta = await stores(res).registry.saveCredential(appId(req), b.label, { username: b.username, password: b.password });
+    res.status(201).json({ label: meta.label });
+  });
+  app.delete('/api/apps/:id/logins/:label', need(CAN_APPROVE), async (req, res) => {
+    await stores(res).registry.deleteCredential(appId(req), z.string().max(80).parse(req.params.label));
+    res.json({ ok: true });
+  });
+
+  // The scenario document arrives as the raw body; its name comes in a header.
+  app.post('/api/apps/:id/import', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || !body.length) throw new AuthError('No file was received.', 400);
+    let fileName = '';
+    try {
+      fileName = decodeURIComponent(req.header('x-file-name') ?? '');
+    } catch { /* treated as unnamed */ }
+    const ext = (/\.[A-Za-z0-9]{1,8}$/.exec(fileName)?.[0] ?? '').toLowerCase();
+    const looksRight = DOC_TYPES[ext];
+    if (!looksRight) throw new AuthError('Use a .pdf, .docx, .xlsx or .md file.', 400);
+    if (!looksRight(body)) throw new AuthError(`That file does not look like a real ${ext} document.`, 400);
+    const tmp = path.join(os.tmpdir(), `qa-import-${randomBytes(8).toString('hex')}${ext}`);
+    await writeFile(tmp, body, { mode: 0o600 });
+    try {
+      let parsed;
+      try {
+        parsed = await parseDocument(tmp);
+      } catch (e) {
+        throw new AuthError(`The document could not be read: ${e instanceof Error ? e.message : String(e)}`, 400);
+      }
+      if (!parsed.scenarios.length) throw new AuthError('No test cases were found. The document needs tables with ID, Steps and Expected columns.', 400);
+      const sum = await new ScenarioStore(db, tenantId).importScenarios(id, parsed.scenarios, {});
+      res.json({ read: parsed.scenarios.length, added: sum.added.length, changed: sum.changed.length, unchanged: sum.unchanged, notInDocument: sum.removed.length, warnings: parsed.warnings.slice(0, 20) });
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  });
+
+  // ---- cases of one application ----
+  app.get('/api/apps/:id/cases', need(), async (req, res) => {
+    const { tenantId, registry, compiledStore, scenarioStore, recordingStore } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const scenarios = await scenarioStore.list(id);
+    const compiled = await compiledStore.currentFor(id);
+    const recordings = await recordingStore.all(id);
+    const lastRows = (
+      await db.query(
+        `SELECT DISTINCT ON (rr.scenario_external_id)
+                rr.scenario_external_id AS id, rr.status, rr.message, rr.duration_ms, rr.created_at, rr.run_id
+           FROM run_results rr JOIN runs r ON r.id = rr.run_id
+          WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.status <> 'not_run'
+          ORDER BY rr.scenario_external_id, rr.created_at DESC`,
+        [tenantId, id],
+      )
+    ).rows as any[];
+    const last = new Map(lastRows.map((r) => [r.id as string, r]));
+    res.json({
+      application: { id: a.id, name: a.name, baseUrl: a.baseUrl, environment: a.environment },
+      cases: scenarios.map((s) => {
+        const c = compiled.get(s.id);
+        const l = last.get(s.id);
+        const state: CaseState = c ? c.status : 'not_compiled';
+        return {
+          id: s.id, section: s.section, title: s.title, state,
+          recorded: recordings.has(s.id), kind: c?.kind ?? null,
+          last: l ? { status: l.status, message: String(l.message).slice(0, 400), at: new Date(l.created_at).toISOString(), runId: l.run_id } : null,
+        };
+      }),
+    });
+  });
+
+  app.get('/api/apps/:id/cases/:cid', need(), async (req, res) => {
+    const { tenantId, registry, compiledStore, scenarioStore, recordingStore } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    const scenario = (await scenarioStore.list(id)).find((s) => s.id === cid);
+    if (!scenario) throw new NotFoundError('Case not found.');
+    const c = (await compiledStore.currentFor(id)).get(cid);
+    const rec = (await recordingStore.all(id)).get(cid);
+    const proposal = await stores(res).repairStore.pendingFor(id, cid);
+    const visuals = await new DbVisualStore(db, tenantId, id).list(cid);
+    const history = (
+      await db.query(
+        `SELECT rr.status, rr.message, rr.duration_ms, rr.created_at, rr.run_id
+           FROM run_results rr JOIN runs r ON r.id = rr.run_id
+          WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.scenario_external_id = $3 AND rr.status <> 'not_run'
+          ORDER BY rr.created_at DESC LIMIT 10`,
+        [tenantId, id, cid],
+      )
+    ).rows as any[];
+    res.json({
+      id: scenario.id, section: scenario.section, title: scenario.title, steps: scenario.steps, expected: scenario.expected,
+      state: (c ? c.status : 'not_compiled') as CaseState,
+      code: c?.code ?? null, model: c?.model ?? null, attempts: c?.attempts ?? null, note: c?.note ?? '', kind: c?.kind ?? null, visuals,
+      repair: proposal && proposal.sourceHash === c?.sourceHash && proposal.oldCode === c?.code ? { id: proposal.id, oldCode: proposal.oldCode, newCode: proposal.newCode, failure: proposal.failure, verified: proposal.verified, note: proposal.note, model: proposal.model, at: proposal.createdAt } : null,
+      recording: rec ? { steps: rec.steps, mustProve: rec.mustProve, loginLabel: rec.loginLabel } : null,
+      history: history.map((h) => ({ status: h.status, message: String(h.message).slice(0, 1200), durationMs: h.duration_ms, at: new Date(h.created_at).toISOString(), runId: h.run_id })),
+    });
+  });
+
+  // Approving is a decision about code that will run against a live site, so it only ever works on
+  // tests that exist and are current; ids with no compiled test are simply not counted.
+  app.post('/api/apps/:id/cases/status', need(CAN_APPROVE), async (req, res) => {
+    const { registry, compiledStore } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const body = z.object({ ids: idList, status: z.enum(['approved', 'rejected']) }).parse(req.body);
+    const changed = await compiledStore.setStatus(id, body.ids, body.status, 'dashboard');
+    res.json({ changed });
+  });
+
+  // ---- runs ----
+  /** The run in progress, in full for its own workspace; others only learn that the runner is busy. */
+  const publicActive = (tenantId: string) => {
+    const cur = manager.current;
+    const queued = manager.queuedFor(tenantId).map((q) => ({
+      id: q.id, kind: q.kind, applicationId: q.applicationId, applicationName: q.applicationName, trigger: q.trigger, scheduleName: q.scheduleName ?? null, total: q.total,
+    }));
+    if (!cur) return queued.length ? { state: 'idle', queued } : null;
+    if (cur.tenantId !== tenantId) return { busy: true, state: cur.state, queued };
+    return {
+      kind: cur.kind, note: cur.note ?? null, summary: cur.summary ?? null, caseId: cur.caseId ?? null,
+      applicationId: cur.applicationId, applicationName: cur.applicationName, startedAt: cur.startedAt ?? cur.queuedAt,
+      total: cur.total, done: cur.done, state: cur.state, runId: cur.runId ?? null, error: cur.error ?? null,
+      trigger: cur.trigger, scheduleName: cur.scheduleName ?? null, workers: cur.workers,
+      alone: cur.outcome?.parallel.alone.length ?? 0, queued,
+    };
+  };
+
+  app.get('/api/active', need(), (_req, res) => {
+    res.json({ active: publicActive(me(res).tenantId), maxParallel });
+  });
+
+  app.post('/api/apps/:id/runs', need(CAN_RUN), async (req, res) => {
+    const { tenantId, registry, scenarioStore } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const body = z
+      .object({
+        ids: idList.optional(),
+        sections: z.array(z.string().min(1).max(80)).max(20).optional(),
+        headless: z.boolean().optional(),
+        parallel: z.number().int().min(1).max(8).optional(),
+      })
+      .parse(req.body ?? {});
+    if (manager.hasRunFor(tenantId, id)) {
+      res.status(409).json({ error: `A run of ${a.name} is already in progress or waiting. Wait for it or cancel it.` });
+      return;
+    }
+    const selected = selectScenarios(await scenarioStore.list(id), body.ids, body.sections);
+    if (!selected.length) {
+      res.status(400).json({ error: 'No cases match.' });
+      return;
+    }
+    let run;
+    try {
+      run = manager.enqueue({
+        tenantId, applicationId: a.id, applicationName: a.name, total: selected.length,
+        ids: body.ids, sections: body.sections, headless: body.headless ?? false, workers: Math.min(body.parallel ?? 1, maxParallel),
+      });
+    } catch (e) {
+      if (e instanceof QueueFullError) {
+        res.status(409).json({ error: e.message });
+        return;
+      }
+      throw e;
+    }
+    res.status(202).json({ started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers });
+  });
+
+  app.post('/api/active/cancel', need(CAN_RUN), (_req, res) => {
+    manager.cancelRunning(me(res).tenantId);
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/queue/:id', need(CAN_RUN), (req, res) => {
+    const id = z.string().min(1).max(40).parse(req.params.id);
+    res.json({ removed: manager.removeQueued(me(res).tenantId, id) });
+  });
+
+  // ---- compile, map and record (the engine) ----
+  const pending = new PendingRecordings();
+  const needEngine = (): Engine => {
+    if (!deps.engine) throw new ConflictError('This copy cannot compile or record tests.');
+    return deps.engine;
+  };
+  const queueJob = (res: Response, job: () => ReturnType<RunManager['enqueueJob']>) => {
+    try {
+      const j = job();
+      res.status(202).json({ started: j.state === 'running', queued: j.state === 'queued' });
+    } catch (e) {
+      if (e instanceof QueueFullError) res.status(409).json({ error: e.message });
+      else throw e;
+    }
+  };
+  const caseParam = z.string().min(1).max(60);
+
+  // What the Setup tab needs to know before offering the buttons.
+  app.get('/api/apps/:id/engine', need(), async (req, res) => {
+    const { registry } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const e = deps.engine;
+    res.json({
+      mapPages: countPages(a.siteMap), logins: Object.keys(await registry.loadLoginsForRun(id)).sort(),
+      aiConfigured: Boolean(e?.aiConfigured), model: e?.model ?? null, canUseBrowser: Boolean(e?.canUseBrowser),
+    });
+  });
+
+  const compileBody = z.object({ ids: idList.optional(), force: z.boolean().default(false), trial: z.boolean().default(true), kind: z.enum(['browser', 'api', 'visual']).default('browser') });
+  app.post('/api/apps/:id/compile/estimate', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const body = compileBody.parse(req.body ?? {});
+    const plan = await planCompile({ db, vault, tenantId: me(res).tenantId, applicationId: appId(req) }, e, body);
+    res.json({ estimate: plan.estimate, logins: plan.logins, aiConfigured: e.aiConfigured, canUseBrowser: e.canUseBrowser });
+  });
+  app.post('/api/apps/:id/compile', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const body = compileBody.extend({ confirm: z.literal(true) }).parse(req.body ?? {});
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart the dashboard.');
+    if (body.trial && !e.canUseBrowser) throw new ConflictError('This copy has no screen to open a browser on, so it cannot try tests against the app. Compile without the trial.');
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError(`${a.name} already has a run or job going or waiting.`);
+    const plan = await planCompile({ db, vault, tenantId, applicationId: id }, e, body);
+    if (!plan.logins.length) throw new ConflictError('Save a test login first (Setup tab). Tests sign in with it.');
+    if (!plan.estimate.toCompile) throw new ConflictError('Every selected case already has a test. Tick "Also rewrite cases that already have a test" to redo them.');
+    queueJob(res, () => manager.enqueueJob({
+      tenantId, applicationId: id, applicationName: a.name, kind: 'compile', total: plan.estimate.toCompile,
+      work: (ctx) => runCompileJob({ db, vault, tenantId, applicationId: id }, e, ctx, body),
+    }));
+  });
+
+  app.post('/api/apps/:id/explore', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const body = z.object({ loginLabel: z.string().min(1).max(40), maxPages: z.number().int().min(1).max(60).default(30) }).parse(req.body ?? {});
+    if (!e.canUseBrowser) throw new ConflictError('This copy has no screen to open a browser on.');
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError(`${a.name} already has a run or job going or waiting.`);
+    queueJob(res, () => manager.enqueueJob({
+      tenantId, applicationId: id, applicationName: a.name, kind: 'explore', total: body.maxPages,
+      work: (ctx) => runExploreJob({ db, vault, tenantId, applicationId: id }, e, ctx, body),
+    }));
+  });
+
+  app.post('/api/apps/:id/cases/:cid/record', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const { tenantId, registry, scenarioStore } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const sc = (await scenarioStore.list(id)).find((s) => s.id.toLowerCase() === caseParam.parse(req.params.cid).toLowerCase());
+    if (!sc) throw new NotFoundError('Case not found.');
+    const body = z.object({ loginLabel: z.string().min(1).max(40) }).parse(req.body ?? {});
+    if (!e.canUseBrowser) throw new ConflictError('This copy has no screen to open a browser on.');
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError(`${a.name} already has a run or job going or waiting.`);
+    pending.drop(tenantId, id, sc.id);
+    queueJob(res, () => manager.enqueueJob({
+      tenantId, applicationId: id, applicationName: a.name, kind: 'record', total: 1, caseId: sc.id,
+      work: (ctx) => runRecordJob({ db, vault, tenantId, applicationId: id }, e, ctx, pending, { caseId: sc.id, loginLabel: body.loginLabel }),
+    }));
+  });
+
+  app.get('/api/apps/:id/cases/:cid/recording/pending', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const p = pending.get(tenantId, id, caseParam.parse(req.params.cid));
+    res.json({ pending: p ? { caseId: p.caseId, steps: p.steps, loginLabel: p.loginLabel } : null });
+  });
+  app.delete('/api/apps/:id/cases/:cid/recording/pending', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    pending.drop(tenantId, id, caseParam.parse(req.params.cid));
+    res.json({ ok: true });
+  });
+  app.post('/api/apps/:id/cases/:cid/recording', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId, registry, recordingStore } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const cid = caseParam.parse(req.params.cid);
+    const body = z.object({ mustProve: z.string().trim().min(5).max(600) }).parse(req.body ?? {});
+    const p = pending.get(tenantId, id, cid);
+    if (!p) throw new ConflictError('There is no new recording waiting for this case. Record it again.');
+    await recordingStore.save(id, { scenarioId: p.caseId, steps: p.steps, mustProve: body.mustProve, loginLabel: p.loginLabel });
+    pending.drop(tenantId, id, cid);
+    res.json({ saved: true });
+  });
+
+  // ---- visual checks: reference screenshots ----
+  const visualStore = (res: Response, applicationId: string) => new DbVisualStore(db, me(res).tenantId, applicationId);
+  const visualName = z.string().regex(VISUAL_NAME);
+  app.get('/api/apps/:id/cases/:cid/visuals/:name/:which', need(), async (req, res) => {
+    const id = appId(req);
+    await stores(res).registry.getApplication(id);
+    const which = z.enum(['baseline.png', 'candidate.png', 'diff.png']).parse(req.params.which).replace('.png', '') as 'baseline' | 'candidate' | 'diff';
+    const img = await visualStore(res, id).image(caseParam.parse(req.params.cid), visualName.parse(req.params.name), which);
+    if (!img) throw new NotFoundError('No such picture.');
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('png').send(img);
+  });
+  app.post('/api/apps/:id/cases/:cid/visuals/:name/approve', need(CAN_APPROVE), async (req, res) => {
+    const id = appId(req);
+    await stores(res).registry.getApplication(id);
+    if (!(await visualStore(res, id).approve(caseParam.parse(req.params.cid), visualName.parse(req.params.name)))) throw new ConflictError('There is no new capture waiting for this check.');
+    res.json({ approved: true });
+  });
+  app.delete('/api/apps/:id/cases/:cid/visuals/:name/candidate', need(CAN_APPROVE), async (req, res) => {
+    const id = appId(req);
+    await stores(res).registry.getApplication(id);
+    if (!(await visualStore(res, id).dismiss(caseParam.parse(req.params.cid), visualName.parse(req.params.name)))) throw new ConflictError('There is no new capture waiting for this check.');
+    res.json({ dismissed: true });
+  });
+
+  // ---- repair suggestions ----
+  app.post('/api/apps/:id/cases/:cid/repair', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const { tenantId, registry, compiledStore } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const cid = caseParam.parse(req.params.cid);
+    const t = (await compiledStore.currentFor(id)).get(cid);
+    if (!t) throw new NotFoundError('This case has no test to repair.');
+    if (t.kind !== 'browser') throw new ConflictError('Repair suggestions work on browser tests only.');
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart the dashboard.');
+    if (!e.canUseBrowser) throw new ConflictError('This copy has no screen to open a browser on, and a fix is tried in a browser before it is offered.');
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError(`${a.name} already has a run or job going or waiting.`);
+    queueJob(res, () => manager.enqueueJob({
+      tenantId, applicationId: id, applicationName: a.name, kind: 'repair', total: 1, caseId: cid,
+      work: (ctx) => runRepairJob({ db, vault, tenantId, applicationId: id }, e, ctx, { caseId: cid }),
+    }));
+  });
+  app.post('/api/apps/:id/repairs/:rid/apply', need(CAN_APPROVE), async (req, res) => {
+    const { registry, compiledStore, repairStore } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const p = await repairStore.get(id, z.string().uuid().parse(req.params.rid));
+    if (!p) throw new NotFoundError('Suggestion not found.');
+    if (p.status !== 'pending') throw new ConflictError('This suggestion was already decided.');
+    const cur = (await compiledStore.currentFor(id)).get(p.scenarioId);
+    if (!cur || cur.sourceHash !== p.sourceHash || cur.code !== p.oldCode) throw new ConflictError('The test changed after this suggestion was made. Ask for a new suggestion.');
+    // Same safety check that every stored test passes before it runs.
+    const check = validateTestCode(p.newCode, { allowNeedsReview: true });
+    if (!check.ok) throw new ConflictError(`The suggested code failed its safety check: ${check.errors.join(' ')}`);
+    if (!(await repairStore.decide(p.id, 'applied', me(res).email))) throw new ConflictError('This suggestion was already decided.');
+    await compiledStore.save(id, { scenarioId: p.scenarioId, sourceHash: p.sourceHash, code: p.newCode, model: p.model, attempts: p.attempts, kind: cur.kind, note: `Repaired after a page change and approved by ${me(res).email}.` });
+    await compiledStore.setStatus(id, [p.scenarioId], 'approved', me(res).email);
+    res.json({ applied: true });
+  });
+  app.delete('/api/apps/:id/repairs/:rid', need(CAN_APPROVE), async (req, res) => {
+    const { registry, repairStore } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const p = await repairStore.get(id, z.string().uuid().parse(req.params.rid));
+    if (!p) throw new NotFoundError('Suggestion not found.');
+    await repairStore.decide(p.id, 'dismissed', me(res).email);
+    res.json({ ok: true });
+  });
+
+  // ---- schedules and alerts ----
+  const publicSchedule = (s: ScheduleRow) => ({
+    id: s.id, name: s.name, when: describeSchedule(s), kind: s.kind, timeOfDay: s.timeOfDay, weekdays: s.weekdays, everyHours: s.everyHours,
+    timezone: s.timezone, parallel: s.parallel, enabled: s.enabled, nextRunAt: s.nextRunAt?.toISOString() ?? null,
+    lastRunAt: s.lastRunAt?.toISOString() ?? null, lastStatus: s.lastStatus, lastNote: s.lastNote, createdBy: s.createdBy,
+  });
+
+  app.get('/api/apps/:id/schedules', need(), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    res.json({ schedules: (await new ScheduleStore(db, tenantId).list(id)).map(publicSchedule) });
+  });
+
+  app.post('/api/apps/:id/schedules', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const body = scheduleInput.parse(req.body ?? {});
+    const store = new ScheduleStore(db, tenantId);
+    if ((await store.list(id)).length >= MAX_SCHEDULES_PER_APP) {
+      res.status(409).json({ error: `An application can have at most ${MAX_SCHEDULES_PER_APP} schedules.` });
+      return;
+    }
+    const s = await store.create(
+      id,
+      { name: body.name, parallel: Math.min(body.parallel, maxParallel), spec: { kind: body.kind, timeOfDay: body.timeOfDay, weekdays: body.weekdays, everyHours: body.everyHours, timezone: body.timezone } },
+      me(res).email,
+    );
+    res.status(201).json({ schedule: publicSchedule(s) });
+  });
+
+  app.patch('/api/schedules/:id', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId } = stores(res);
+    const body = z.object({ enabled: z.boolean() }).parse(req.body ?? {});
+    const store = new ScheduleStore(db, tenantId);
+    await store.setEnabled(uuid.parse(req.params.id), body.enabled);
+    res.json({ schedule: publicSchedule(await store.get(uuid.parse(req.params.id))) });
+  });
+
+  app.delete('/api/schedules/:id', need(CAN_APPROVE), async (req, res) => {
+    const { tenantId } = stores(res);
+    res.json({ removed: await new ScheduleStore(db, tenantId).delete(uuid.parse(req.params.id)) });
+  });
+
+  const publicAlerts = async (tenantId: string) => {
+    const a = await new AlertStore(db, tenantId).get();
+    return {
+      emails: a.emails, webhookUrl: a.webhookUrl, onFailure: a.onFailure, onRecovery: a.onRecovery, scheduledOnly: a.scheduledOnly,
+      lastSentAt: a.lastSentAt?.toISOString() ?? null, lastError: a.lastError, emailIsReal: deps.mailKind !== 'console',
+    };
+  };
+  app.get('/api/alerts', need(), async (_req, res) => {
+    res.json({ alerts: await publicAlerts(me(res).tenantId) });
+  });
+  app.put('/api/alerts', need(CAN_MANAGE), async (req, res) => {
+    const { tenantId } = stores(res);
+    const body = z
+      .object({
+        emails: z.array(z.string().trim().toLowerCase().email().max(200)).max(10),
+        webhookUrl: z.string().trim().max(500).nullable(),
+        onFailure: z.boolean(),
+        onRecovery: z.boolean(),
+        scheduledOnly: z.boolean(),
+      })
+      .parse(req.body ?? {});
+    const webhookUrl = body.webhookUrl || null;
+    if (webhookUrl) {
+      const problem = (deps.alerter ?? new Alerter({ db, mailer: { kind: 'memory', send: async () => undefined }, publicUrl: '', blockPrivateTargets: deps.blockPrivateTargets })).checkWebhook(webhookUrl);
+      if (problem) {
+        res.status(400).json({ error: problem });
+        return;
+      }
+    }
+    await new AlertStore(db, tenantId).put({ ...body, emails: [...new Set(body.emails)], webhookUrl });
+    res.json({ alerts: await publicAlerts(tenantId) });
+  });
+  app.post('/api/alerts/test', need(CAN_MANAGE), async (_req, res) => {
+    if (!deps.alerter) {
+      res.status(501).json({ error: 'Alerts are not set up on this copy.' });
+      return;
+    }
+    const r = await deps.alerter.sendTest(me(res).tenantId, me(res).email);
+    res.json(r);
+  });
+
+  app.get('/api/apps/:id/runs', need(), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const runs = (
+      await db.query(
+        `SELECT r.id, r.status, r.trigger, r.started_at, r.finished_at, r.created_at,
+                COALESCE(json_object_agg(c.status, c.n) FILTER (WHERE c.status IS NOT NULL), '{}'::json) AS counts
+           FROM runs r
+           LEFT JOIN (SELECT run_id, status, count(*)::int AS n FROM run_results GROUP BY run_id, status) c ON c.run_id = r.id
+          WHERE r.tenant_id = $1 AND r.application_id = $2
+          GROUP BY r.id ORDER BY r.created_at DESC LIMIT 30`,
+        [tenantId, id],
+      )
+    ).rows as any[];
+    res.json({
+      runs: runs.map((r) => ({
+        id: r.id, status: r.status, trigger: r.trigger, counts: r.counts,
+        at: new Date(r.finished_at ?? r.created_at).toISOString(),
+        seconds: r.started_at && r.finished_at ? Math.round((new Date(r.finished_at).getTime() - new Date(r.started_at).getTime()) / 1000) : null,
+      })),
+    });
+  });
+
+  // The full report for one run, the same page "qa run" writes to disk.
+  app.get('/report/:runId', need(), async (req, res) => {
+    const runId = uuid.parse(req.params.runId);
+    res.type('html').send(await renderHtml(await loadReport(db, me(res).tenantId, runId)));
+  });
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'Not found.' });
+  });
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: 'Invalid input.', details: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`) });
+    } else if (err instanceof ConflictError) {
+      res.status(409).json({ error: err.message });
+    } else if ((err as { type?: string })?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'That file is too large (the limit is 15 MB).' });
+    } else if ((err as { type?: string })?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'The request could not be read.' });
+    } else if (err instanceof AuthError) {
+      res.status(err.status).json({ error: err.message });
+    } else if (err instanceof NotFoundError) {
+      res.status(404).json({ error: err.message });
+    } else {
+      console.error(err);
+      res.status(500).json({ error: 'Something went wrong.' });
+    }
+  });
+
+  return app;
+}

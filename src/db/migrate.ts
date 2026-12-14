@@ -1,0 +1,322 @@
+import type { Db } from './index.js';
+
+/**
+ * Schema. Every table that holds customer data carries tenant_id, and the
+ * repository layer always filters on it. Appending a new migration to the end
+ * of this list is the only supported way to change the schema.
+ */
+export const migrations: { id: string; sql: string }[] = [
+  {
+    id: '001_core',
+    sql: `
+      CREATE TABLE tenants (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE users (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        email text NOT NULL,
+        role text NOT NULL CHECK (role IN ('owner','admin','qa_lead','tester','viewer')),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, email)
+      );
+
+      -- Only a SHA-256 hash of each token is stored; the token itself is shown once.
+      CREATE TABLE api_tokens (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash text NOT NULL UNIQUE,
+        label text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        revoked_at timestamptz
+      );
+
+      CREATE TABLE applications (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        base_url text NOT NULL,
+        environment text NOT NULL DEFAULT 'staging',
+        stack text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, name)
+      );
+
+      -- Test credentials, encrypted (AES-256-GCM). Never returned by the API.
+      CREATE TABLE credentials (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        label text NOT NULL,
+        ciphertext text NOT NULL,
+        iv text NOT NULL,
+        auth_tag text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, label)
+      );
+    `,
+  },
+  {
+    id: '002_runs',
+    sql: `
+      CREATE TABLE scenarios (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        external_id text NOT NULL,
+        title text NOT NULL,
+        steps jsonb NOT NULL DEFAULT '[]',
+        expected text NOT NULL DEFAULT '',
+        depends_on text[] NOT NULL DEFAULT '{}',
+        source_hash text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, external_id)
+      );
+
+      CREATE TABLE runs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        status text NOT NULL DEFAULT 'queued'
+          CHECK (status IN ('queued','running','paused','completed','cancelled','failed')),
+        trigger text NOT NULL DEFAULT 'manual',
+        started_at timestamptz,
+        finished_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE run_results (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL,
+        status text NOT NULL
+          CHECK (status IN ('pass','fail','blocked','not_run','needs_review')),
+        severity text CHECK (severity IN ('S1','S2','S3','S4')),
+        message text NOT NULL DEFAULT '',
+        duration_ms integer NOT NULL DEFAULT 0,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (run_id, scenario_external_id)
+      );
+
+      CREATE TABLE evidence (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        result_id uuid NOT NULL REFERENCES run_results(id) ON DELETE CASCADE,
+        kind text NOT NULL CHECK (kind IN ('screenshot','trace','console','network','note')),
+        path text,
+        detail text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE INDEX idx_runs_tenant_app ON runs (tenant_id, application_id, created_at DESC);
+      CREATE INDEX idx_results_run ON run_results (run_id);
+    `,
+  },
+  {
+    id: '003_compiled_tests',
+    sql: `
+      ALTER TABLE applications ADD COLUMN login_recipe jsonb NOT NULL DEFAULT '{}';
+      ALTER TABLE scenarios ADD COLUMN section text NOT NULL DEFAULT '';
+
+      -- One row per scenario version that has been compiled. source_hash ties the code to the
+      -- exact wording it was written from; if the document changes, the old code is stale.
+      CREATE TABLE compiled_tests (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL,
+        source_hash text NOT NULL,
+        code text NOT NULL,
+        model text NOT NULL DEFAULT '',
+        attempts integer NOT NULL DEFAULT 1,
+        status text NOT NULL DEFAULT 'pending_review'
+          CHECK (status IN ('pending_review','approved','rejected')),
+        approved_by text,
+        approved_at timestamptz,
+        note text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, scenario_external_id, source_hash)
+      );
+      CREATE INDEX idx_compiled_app ON compiled_tests (tenant_id, application_id);
+    `,
+  },
+  {
+    id: '004_app_knowledge',
+    sql: `
+      ALTER TABLE applications ADD COLUMN site_map text NOT NULL DEFAULT '';
+      ALTER TABLE applications ADD COLUMN notes text NOT NULL DEFAULT '';
+    `,
+  },
+  {
+    id: '005_recordings',
+    sql: `
+      -- Steps a person recorded by hand on the real application, used as the starting point when the AI
+      -- writes the test for that case. One recording per case; recording again replaces it.
+      CREATE TABLE recordings (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL,
+        steps text NOT NULL,
+        must_prove text NOT NULL DEFAULT '',
+        login_label text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, scenario_external_id)
+      );
+    `,
+  },
+  {
+    id: '006_accounts',
+    sql: `
+      -- Sign-in for people. A password is stored only as a salted scrypt hash; sessions and one-time
+      -- links are stored only as SHA-256 hashes of the secret the person holds.
+      ALTER TABLE users ADD COLUMN password_hash text;
+      ALTER TABLE users ADD COLUMN email_verified_at timestamptz;
+      ALTER TABLE users ADD COLUMN disabled_at timestamptz;
+      -- People who existed before sign-in was added were created by an administrator: treat them as verified.
+      UPDATE users SET email_verified_at = now();
+      -- One email, one account, across all workspaces (people sign in with just an email and a password).
+      CREATE UNIQUE INDEX users_email_lower ON users (lower(email));
+
+      CREATE TABLE auth_tokens (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        purpose text NOT NULL CHECK (purpose IN ('verify','reset')),
+        token_hash text NOT NULL UNIQUE,
+        expires_at timestamptz NOT NULL,
+        used_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE sessions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash text NOT NULL UNIQUE,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX idx_sessions_user ON sessions (user_id);
+    `,
+  },
+  {
+    id: '007_profiles',
+    sql: `
+      -- Who the person is, collected at sign-up. Older users simply have none of this.
+      ALTER TABLE users ADD COLUMN full_name text;
+      ALTER TABLE users ADD COLUMN designation text;
+      ALTER TABLE users ADD COLUMN phone text;
+      ALTER TABLE users ADD COLUMN terms_accepted_at timestamptz;
+    `,
+  },
+  {
+    id: '008_schedules_alerts',
+    sql: `
+      -- Timed runs. weekdays is a comma list of 0 (Sunday) to 6 (Saturday); empty means every day.
+      CREATE TABLE schedules (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        kind text NOT NULL CHECK (kind IN ('daily','hourly')),
+        time_of_day text,
+        weekdays text NOT NULL DEFAULT '',
+        every_hours integer,
+        timezone text NOT NULL,
+        parallel integer NOT NULL DEFAULT 1,
+        enabled boolean NOT NULL DEFAULT true,
+        next_run_at timestamptz,
+        last_run_at timestamptz,
+        last_status text,
+        last_note text NOT NULL DEFAULT '',
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX idx_schedules_due ON schedules (enabled, next_run_at);
+      CREATE INDEX idx_schedules_app ON schedules (tenant_id, application_id);
+
+      -- Who is told when tests fail. One row per workspace. emails is a JSON list.
+      CREATE TABLE alert_settings (
+        tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        emails text NOT NULL DEFAULT '[]',
+        webhook_url text,
+        on_failure boolean NOT NULL DEFAULT true,
+        on_recovery boolean NOT NULL DEFAULT true,
+        scheduled_only boolean NOT NULL DEFAULT false,
+        last_sent_at timestamptz,
+        last_error text,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+    `,
+  },
+  {
+    id: '009_repair_api_visual',
+    sql: `
+      -- What kind of check a compiled test is: browser steps, direct API calls, or screenshot comparison.
+      ALTER TABLE compiled_tests ADD COLUMN kind text NOT NULL DEFAULT 'browser'
+        CHECK (kind IN ('browser','api','visual'));
+
+      -- A fix the AI proposed for a test that stopped working. Nothing changes until a person applies it.
+      CREATE TABLE repair_proposals (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL,
+        source_hash text NOT NULL,
+        old_code text NOT NULL,
+        new_code text NOT NULL,
+        failure text NOT NULL DEFAULT '',
+        verified boolean NOT NULL DEFAULT false,
+        model text NOT NULL DEFAULT '',
+        attempts integer NOT NULL DEFAULT 1,
+        note text NOT NULL DEFAULT '',
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','dismissed')),
+        decided_by text,
+        decided_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX idx_repairs_case ON repair_proposals (tenant_id, application_id, scenario_external_id, created_at DESC);
+
+      -- Reference screenshots for visual checks. baseline is the approved look; candidate is the latest
+      -- capture that is waiting for a person (a first capture, or one that differs from the baseline).
+      CREATE TABLE visual_baselines (
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL,
+        name text NOT NULL,
+        baseline bytea,
+        candidate bytea,
+        diff bytea,
+        diff_ratio real,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (application_id, scenario_external_id, name)
+      );
+    `,
+  },
+];
+
+export async function migrate(db: Db): Promise<string[]> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id text PRIMARY KEY,
+      applied_at timestamptz NOT NULL DEFAULT now()
+    );
+  `);
+  const done = new Set(
+    (await db.query<{ id: string }>('SELECT id FROM schema_migrations')).rows.map((r) => r.id),
+  );
+  const applied: string[] = [];
+  for (const m of migrations) {
+    if (done.has(m.id)) continue;
+    await db.tx(async (t) => {
+      await t.exec(m.sql);
+      await t.query('INSERT INTO schema_migrations (id) VALUES ($1)', [m.id]);
+    });
+    applied.push(m.id);
+  }
+  return applied;
+}
