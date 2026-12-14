@@ -11,5 +11,7 @@ describe('common test-case template (Case Description / Module / Preconditions /
     expect(first.section).toBe('Authentication');
     expect(first.steps).toContain('Preconditions:');
     expect(first.steps).toContain('Test data:');
+    expect(['critical', 'high', 'medium', 'low']).toContain(first.priority);
+    expect(['functional', 'api', 'ui', 'integration', 'regression', 'other']).toContain(first.testType);
   });
 });

@@ -306,6 +306,42 @@ export const migrations: { id: string; sql: string }[] = [
         CHECK (status IN ('active','inactive','archived'));
     `,
   },
+  {
+    id: '011_case_repository',
+    sql: `
+      -- Repository fields for each case. None of them changes the case's wording hash,
+      -- so editing them never makes an approved test stale.
+      ALTER TABLE scenarios ADD COLUMN priority text NOT NULL DEFAULT 'medium'
+        CHECK (priority IN ('critical','high','medium','low'));
+      ALTER TABLE scenarios ADD COLUMN test_type text NOT NULL DEFAULT 'functional'
+        CHECK (test_type IN ('functional','api','ui','integration','regression','other'));
+      ALTER TABLE scenarios ADD COLUMN tags text[] NOT NULL DEFAULT '{}';
+      ALTER TABLE scenarios ADD COLUMN origin text NOT NULL DEFAULT 'import' CHECK (origin IN ('import','manual'));
+      ALTER TABLE scenarios ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+
+      -- Every version of every case: created, imported, edited or duplicated, and by whom.
+      CREATE TABLE scenario_versions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        external_id text NOT NULL,
+        version integer NOT NULL,
+        change text NOT NULL,
+        changed_by text NOT NULL DEFAULT '',
+        title text NOT NULL,
+        section text NOT NULL DEFAULT '',
+        steps text NOT NULL DEFAULT '',
+        expected text NOT NULL DEFAULT '',
+        priority text NOT NULL DEFAULT 'medium',
+        test_type text NOT NULL DEFAULT 'functional',
+        tags text[] NOT NULL DEFAULT '{}',
+        source_hash text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, external_id, version)
+      );
+      CREATE INDEX scenario_versions_case ON scenario_versions (application_id, external_id);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

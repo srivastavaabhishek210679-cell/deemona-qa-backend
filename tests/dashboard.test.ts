@@ -328,3 +328,36 @@ describe('application registry', () => {
     await request(dash).patch('/api/apps/' + appId).set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({ status: 'active' }).expect(200);
   });
 });
+
+describe('test case repository', () => {
+  const post = (path: string, body: unknown) => request(dash).post(path).set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send(body as any);
+  it('creates, edits, duplicates, bulk-edits, keeps history, exports and deletes cases', async () => {
+    const base = '/api/apps/' + appId;
+    await post(base + '/cases', { id: 'tc-new-001', title: 'Create a portfolio', section: 'Portfolio', steps: 'Open portfolios. Press New. Save.', expected: 'The portfolio is listed.', priority: 'high', testType: 'ui', tags: ['smoke'] }).expect(201);
+    await post(base + '/cases', { id: 'TC-NEW-001', title: 'Again', steps: 'Open it now.', expected: 'Shown.' }).expect(409);
+    await post(base + '/cases', { id: 'bad id', title: 'Bad', steps: 'Open it now.', expected: 'Shown.' }).expect(400);
+    let list = (await request(dash).get(base + '/cases').set('Host', HOST).set('Cookie', cookie).expect(200)).body.cases;
+    let c = list.find((x: any) => x.id === 'TC-NEW-001');
+    expect(c).toMatchObject({ priority: 'high', testType: 'ui', tags: ['smoke'], origin: 'manual', state: 'not_compiled' });
+    // Priority-only edit keeps the wording; a steps edit changes it.
+    let r = await request(dash).patch(base + '/cases/TC-NEW-001').set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({ priority: 'low' }).expect(200);
+    expect(r.body.wordingChanged).toBe(false);
+    let one = (await request(dash).get(base + '/cases').set('Host', HOST).set('Cookie', cookie)).body.cases.find((y: any) => y.id === 'TC-NEW-001');
+    expect(one).toMatchObject({ priority: 'low', testType: 'ui', tags: ['smoke'], section: 'Portfolio' });
+    r = await request(dash).patch(base + '/cases/TC-NEW-001').set('Host', HOST).set('Cookie', cookie).set('X-QA-Dashboard', '1').send({ steps: 'Open portfolios. Press New. Type a name. Save.' }).expect(200);
+    expect(r.body.wordingChanged).toBe(true);
+    await post(base + '/cases/TC-NEW-001/duplicate', { newId: 'TC-NEW-002' }).expect(201);
+    expect((await post(base + '/cases/bulk', { ids: ['TC-NEW-001', 'TC-NEW-002'], testType: 'regression', addTags: ['nightly'] }).expect(200)).body.changed).toBe(2);
+    list = (await request(dash).get(base + '/cases').set('Host', HOST).set('Cookie', cookie)).body.cases;
+    c = list.find((x: any) => x.id === 'TC-NEW-002');
+    expect(c.testType).toBe('regression');
+    expect(c.tags.sort()).toEqual(['nightly', 'smoke']);
+    const v = (await request(dash).get(base + '/cases/TC-NEW-001/versions').set('Host', HOST).set('Cookie', cookie).expect(200)).body.versions;
+    expect(v.map((x: any) => x.change)).toEqual(['bulk edit', 'edited', 'edited', 'created']);
+    expect(v[3].priority).toBe('high');
+    const x = await request(dash).get(base + '/export/cases.xlsx?ids=TC-NEW-001').set('Host', HOST).set('Cookie', cookie).buffer(true).parse((res, cb) => { const d: Buffer[] = []; res.on('data', (b: Buffer) => d.push(b)); res.on('end', () => cb(null, Buffer.concat(d))); }).expect(200);
+    expect(x.headers['content-type']).toMatch(/spreadsheetml/);
+    expect((x.body as Buffer).subarray(0, 2).toString()).toBe('PK');
+    expect((await post(base + '/cases/delete', { ids: ['TC-NEW-001', 'TC-NEW-002'] }).expect(200)).body.deleted).toBe(2);
+  });
+});

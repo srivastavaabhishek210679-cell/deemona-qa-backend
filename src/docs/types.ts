@@ -9,6 +9,40 @@ export interface ParsedScenario {
   expected: string;
   dependsOn: string[];
   sourceHash: string;
+  /** Only set when the document has the column; otherwise the stored value is kept. */
+  priority?: Priority;
+  testType?: TestType;
+  tags?: string[];
+}
+
+export const PRIORITIES = ['critical', 'high', 'medium', 'low'] as const;
+export type Priority = (typeof PRIORITIES)[number];
+export const TEST_TYPES = ['functional', 'api', 'ui', 'integration', 'regression', 'other'] as const;
+export type TestType = (typeof TEST_TYPES)[number];
+
+/** Reads a priority as written in common templates: High, P1, Critical, Blocker... */
+export function toPriority(v: string | undefined): Priority | undefined {
+  const t = normalizeSpace(v ?? '').toLowerCase();
+  if (!t) return undefined;
+  if (/^(critical|blocker|urgent|p0|highest)/.test(t)) return 'critical';
+  if (/^(high|p1|major)/.test(t)) return 'high';
+  if (/^(medium|normal|p2|moderate)/.test(t)) return 'medium';
+  if (/^(low|p3|p4|minor|trivial|lowest)/.test(t)) return 'low';
+  return undefined;
+}
+/** Reads a test type: Functional, API, UI, Integration, Regression (and close spellings). */
+export function toTestType(v: string | undefined): TestType | undefined {
+  const t = normalizeSpace(v ?? '').toLowerCase();
+  if (!t) return undefined;
+  if (/api|backend|service|rest/.test(t)) return 'api';
+  if (/regress/.test(t)) return 'regression';
+  if (/integrat|e2e|end.to.end/.test(t)) return 'integration';
+  if (/\bui\b|visual|user interface|layout/.test(t)) return 'ui';
+  if (/function|smoke|sanity|positive|negative/.test(t)) return 'functional';
+  return 'other';
+}
+export function toTags(v: string | undefined): string[] {
+  return [...new Set(normalizeSpace(v ?? '').split(/[,;#]+/).map((x) => x.trim().toLowerCase().replace(/\s+/g, '-')).filter((x) => x && x.length <= 30))].slice(0, 12);
 }
 
 export interface ParseResult {
@@ -56,6 +90,9 @@ export function findColumns(header: string[]): {
   module: number;
   preconditions: number;
   testData: number;
+  priority: number;
+  testType: number;
+  tags: number;
 } | null {
   const lower = header.map((h) => h.trim().toLowerCase());
   const id = lower.findIndex((h) => ['id', 'case id', 'test id', 'test case id', 'tc id', 'scenario id'].includes(h));
@@ -73,6 +110,9 @@ export function findColumns(header: string[]): {
         module: at(['module', 'feature', 'area', 'section']),
         preconditions: at(['preconditions', 'precondition', 'pre-conditions', 'prerequisites']),
         testData: at(['test data', 'data']),
+        priority: at(['priority', 'prio']),
+        testType: at(['test type', 'type', 'category']),
+        tags: at(['tags', 'tag', 'labels', 'label']),
       }
     : null;
 }
@@ -106,9 +146,11 @@ export function rowsToScenarios(
     const steps = extra.length ? `${rawSteps} ${extra.join(' ')}` : rawSteps;
     const title = cols.title >= 0 ? row[cols.title] : undefined;
     const mod = cols.module >= 0 ? normalizeSpace(row[cols.module] ?? '') : '';
-    out.push(
-      makeScenario(id, mod || section, steps, expected, extractDependencies(`${rawSteps} ${expected}`, id), title),
-    );
+    const sc = makeScenario(id, mod || section, steps, expected, extractDependencies(`${rawSteps} ${expected}`, id), title);
+    if (cols.priority >= 0) sc.priority = toPriority(row[cols.priority]);
+    if (cols.testType >= 0) sc.testType = toTestType(row[cols.testType]);
+    if (cols.tags >= 0) sc.tags = toTags(row[cols.tags]);
+    out.push(sc);
   }
   return out;
 }

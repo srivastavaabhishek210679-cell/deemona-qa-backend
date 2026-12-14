@@ -26,7 +26,9 @@ import { validateTestCode } from '../compiler/validate.js';
 import { QueueFullError, RunManager, type StartRun } from '../run/manager.js';
 import { describeSchedule, scheduleInput } from '../run/schedule.js';
 import { MAX_SCHEDULES_PER_APP, ScheduleStore, type ScheduleRow } from '../run/scheduleStore.js';
-import { ScenarioStore } from '../scenarios/store.js';
+import { ScenarioStore, CaseExistsError } from '../scenarios/store.js';
+import { CASE_ID, PRIORITIES, TEST_TYPES } from '../docs/types.js';
+import ExcelJS from 'exceljs';
 
 export type { StartRun } from '../run/manager.js';
 
@@ -473,7 +475,7 @@ export function createDashboard(deps: DashboardDeps) {
         throw new AuthError(`The document could not be read: ${e instanceof Error ? e.message : String(e)}`, 400);
       }
       if (!parsed.scenarios.length) throw new AuthError('No test cases were found. The document needs tables with ID, Steps and Expected columns.', 400);
-      const sum = await new ScenarioStore(db, tenantId).importScenarios(id, parsed.scenarios, {});
+      const sum = await new ScenarioStore(db, tenantId).importScenarios(id, parsed.scenarios, { by: me(res).email });
       res.json({ read: parsed.scenarios.length, added: sum.added.length, changed: sum.changed.length, unchanged: sum.unchanged, notInDocument: sum.removed.length, warnings: parsed.warnings.slice(0, 20) });
     } finally {
       await rm(tmp, { force: true });
@@ -507,11 +509,130 @@ export function createDashboard(deps: DashboardDeps) {
         const state: CaseState = c ? c.status : 'not_compiled';
         return {
           id: s.id, section: s.section, title: s.title, state,
+          priority: s.priority, testType: s.testType, tags: s.tags, origin: s.origin, updatedAt: s.updatedAt,
+          // A short part of the steps, so the list can be searched by description too.
+          summary: s.steps.slice(0, 240),
           recorded: recordings.has(s.id), kind: c?.kind ?? null,
           last: l ? { status: l.status, message: String(l.message).slice(0, 400), at: new Date(l.created_at).toISOString(), runId: l.run_id } : null,
         };
       }),
     });
+  });
+
+  // ---- the test case repository: create, edit, duplicate, bulk changes, history, export ----
+  const tagList = z.array(z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9._-]{0,29}$/, 'Tags use letters, digits, dot, dash or underscore, up to 30 characters')).max(12);
+  const caseFields = z.object({
+    title: z.string().trim().min(3).max(120),
+    section: z.string().trim().max(80).default('General'),
+    steps: z.string().trim().min(5).max(6000),
+    expected: z.string().trim().min(3).max(3000),
+    priority: z.enum(PRIORITIES).default('medium'),
+    testType: z.enum(TEST_TYPES).default('functional'),
+    tags: tagList.default([]),
+  });
+  const newCaseId = z.string().trim().toUpperCase().regex(CASE_ID, 'Use an ID like AUTH-01 or TC-FIN-001: capital letters, a dash, then 1 to 3 digits.');
+  const wrapExists = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if (e instanceof CaseExistsError) throw new ConflictError(e.message); throw e; } };
+
+  app.post('/api/apps/:id/cases', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore, registry } = stores(res);
+    const id = appId(req);
+    await registry.getApplication(id);
+    const b = caseFields.extend({ id: newCaseId }).parse(req.body ?? {});
+    const sc = await wrapExists(() => scenarioStore.create(id, b.id, b, me(res).email));
+    res.status(201).json({ id: sc.id });
+  });
+
+  app.patch('/api/apps/:id/cases/:cid', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    if (!(await scenarioStore.get(id, cid))) throw new NotFoundError('Case not found.');
+    // No defaults here: a field left out keeps its current value.
+    const b = z.object({
+      title: z.string().trim().min(3).max(120), section: z.string().trim().max(80), steps: z.string().trim().min(5).max(6000),
+      expected: z.string().trim().min(3).max(3000), priority: z.enum(PRIORITIES), testType: z.enum(TEST_TYPES), tags: tagList,
+    }).partial().parse(req.body ?? {});
+    const r = await scenarioStore.update(id, cid, b, me(res).email);
+    res.json({ id: cid, wordingChanged: r.wordingChanged });
+  });
+
+  app.post('/api/apps/:id/cases/:cid/duplicate', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore } = stores(res);
+    const id = appId(req);
+    const cid = caseId.parse(req.params.cid);
+    const src = await scenarioStore.get(id, cid);
+    if (!src) throw new NotFoundError('Case not found.');
+    const b = z.object({ newId: newCaseId }).parse(req.body ?? {});
+    const sc = await wrapExists(() => scenarioStore.create(id, b.newId, {
+      title: (src.title + ' (copy)').slice(0, 120), section: src.section, steps: src.steps, expected: src.expected,
+      priority: src.priority, testType: src.testType, tags: src.tags,
+    }, me(res).email, 'duplicated from ' + cid));
+    res.status(201).json({ id: sc.id });
+  });
+
+  app.post('/api/apps/:id/cases/bulk', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore } = stores(res);
+    const id = appId(req);
+    const b = z.object({
+      ids: idList, priority: z.enum(PRIORITIES).optional(), testType: z.enum(TEST_TYPES).optional(),
+      addTags: tagList.optional(), removeTags: tagList.optional(),
+    }).parse(req.body ?? {});
+    const n = await scenarioStore.bulkSet(id, b.ids, b, me(res).email);
+    res.json({ changed: n });
+  });
+
+  app.post('/api/apps/:id/cases/delete', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore, tenantId } = stores(res);
+    const id = appId(req);
+    if (manager.hasRunFor(tenantId, id)) throw new ConflictError('A run or job of this application is going or waiting. Wait for it to finish first.');
+    const b = z.object({ ids: idList }).parse(req.body ?? {});
+    res.json({ deleted: await scenarioStore.remove(id, b.ids) });
+  });
+
+  app.get('/api/apps/:id/cases/:cid/versions', need(), async (req, res) => {
+    const { scenarioStore } = stores(res);
+    res.json({ versions: await scenarioStore.versions(appId(req), caseId.parse(req.params.cid)) });
+  });
+
+  // The cases as an Excel file in the same columns the importer reads, so it can be edited and imported back.
+  app.get('/api/apps/:id/export/cases.xlsx', need(), async (req, res) => {
+    const { registry, scenarioStore, compiledStore, tenantId } = stores(res);
+    const id = appId(req);
+    const a = await registry.getApplication(id);
+    const want = typeof req.query.ids === 'string' && req.query.ids ? new Set(req.query.ids.split(',').slice(0, 5000)) : null;
+    const list = (await scenarioStore.list(id)).filter((s) => !want || want.has(s.id));
+    const compiled = await compiledStore.currentFor(id);
+    const last = new Map(((await db.query(
+      `SELECT DISTINCT ON (rr.scenario_external_id) rr.scenario_external_id AS id, rr.status, rr.created_at
+         FROM run_results rr JOIN runs r ON r.id = rr.run_id
+        WHERE rr.tenant_id = $1 AND r.application_id = $2 AND rr.status <> 'not_run'
+        ORDER BY rr.scenario_external_id, rr.created_at DESC`, [tenantId, id])).rows as any[]).map((r) => [r.id, r]));
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Test Cases');
+    ws.columns = [
+      { header: 'ID', key: 'id', width: 14 }, { header: 'Case Description', key: 'title', width: 44 }, { header: 'Module', key: 'section', width: 24 },
+      { header: 'Steps', key: 'steps', width: 70 }, { header: 'Expected', key: 'expected', width: 50 }, { header: 'Priority', key: 'priority', width: 10 },
+      { header: 'Test Type', key: 'type', width: 13 }, { header: 'Tags', key: 'tags', width: 24 }, { header: 'Test', key: 'test', width: 16 },
+      { header: 'Last Result', key: 'result', width: 12 }, { header: 'Last Executed', key: 'at', width: 20 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    // A spreadsheet treats a leading = + - @ as a formula; keep every cell as plain text.
+    const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) ? "'" + v : v);
+    for (const s of list) {
+      const l = last.get(s.id);
+      ws.addRow({
+        id: s.id, title: safe(s.title), section: safe(s.section), steps: safe(s.steps), expected: safe(s.expected),
+        priority: s.priority, type: s.testType, tags: (s.tags ?? []).join(', '),
+        test: compiled.get(s.id)?.status ?? 'not compiled', result: l?.status ?? '', at: l ? new Date(l.created_at).toISOString().replace('T', ' ').slice(0, 16) : '',
+      });
+    }
+    ws.getColumn('steps').alignment = { wrapText: true, vertical: 'top' };
+    ws.getColumn('expected').alignment = { wrapText: true, vertical: 'top' };
+    const name = (a.name.replace(/[^A-Za-z0-9 _-]/g, '').trim() || 'application') + ' test cases.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.send(Buffer.from(await wb.xlsx.writeBuffer()));
   });
 
   app.get('/api/apps/:id/cases/:cid', need(), async (req, res) => {
