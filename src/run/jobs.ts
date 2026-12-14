@@ -55,7 +55,7 @@ export interface CompileEstimate {
 }
 
 /** Dollars per million tokens for models whose price is known. Anything else shows tokens only. */
-function priceFor(model: string): { input: number; output: number } | null {
+export function priceFor(model: string): { input: number; output: number } | null {
   return /haiku-4-5/.test(model) ? { input: 1, output: 5 } : null;
 }
 

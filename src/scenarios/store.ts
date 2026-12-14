@@ -13,7 +13,7 @@ export interface StoredScenario {
   priority?: Priority;
   testType?: TestType;
   tags?: string[];
-  origin?: 'import' | 'manual';
+  origin?: 'import' | 'manual' | 'ai';
   updatedAt?: string;
   createdAt?: string;
   /** Steps as rows, when a person wrote them in the dashboard. */
@@ -198,16 +198,16 @@ export class ScenarioStore {
   }
 
   /** A case typed in the dashboard rather than imported. */
-  async create(applicationId: string, id: string, input: CaseInput, by: string, change = 'created'): Promise<StoredScenario> {
+  async create(applicationId: string, id: string, input: CaseInput, by: string, change = 'created', origin: 'manual' | 'ai' = 'manual'): Promise<StoredScenario> {
     return this.db.tx(async (t) => {
       const exists = await t.query('SELECT 1 FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id]);
       if (exists.rows[0]) throw new CaseExistsError(`A case with ID ${id} already exists in this application.`);
       const sc = this.build(id, input);
       await t.query(
         `INSERT INTO scenarios (tenant_id, application_id, external_id, section, title, steps, expected, depends_on, source_hash, priority, test_type, tags, origin, step_rows)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'manual',$13::jsonb)`,
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$14,$13::jsonb)`,
         [this.tenantId, applicationId, id, sc.section, sc.title, JSON.stringify(sc.steps), sc.expected, sc.dependsOn, sc.sourceHash,
-          input.priority ?? 'medium', input.testType ?? 'functional', input.tags ?? [], input.stepRows ? JSON.stringify(input.stepRows) : null],
+          input.priority ?? 'medium', input.testType ?? 'functional', input.tags ?? [], input.stepRows ? JSON.stringify(input.stepRows) : null, origin],
       );
       await this.addVersion(t, applicationId, id, change, by);
       return fromRow((await t.query('SELECT * FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id])).rows[0]);

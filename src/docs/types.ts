@@ -17,7 +17,7 @@ export interface ParsedScenario {
 
 export const PRIORITIES = ['critical', 'high', 'medium', 'low'] as const;
 export type Priority = (typeof PRIORITIES)[number];
-export const TEST_TYPES = ['functional', 'api', 'ui', 'integration', 'regression', 'other'] as const;
+export const TEST_TYPES = ['functional', 'api', 'ui', 'integration', 'regression', 'security', 'other'] as const;
 export type TestType = (typeof TEST_TYPES)[number];
 
 /** Reads a priority as written in common templates: High, P1, Critical, Blocker... */
@@ -36,6 +36,7 @@ export function toTestType(v: string | undefined): TestType | undefined {
   if (!t) return undefined;
   if (/api|backend|service|rest/.test(t)) return 'api';
   if (/regress/.test(t)) return 'regression';
+  if (/secur|authori[sz]ation|isolation|penetration|vulnerab/.test(t)) return 'security';
   if (/integrat|e2e|end.to.end/.test(t)) return 'integration';
   if (/\bui\b|visual|user interface|layout/.test(t)) return 'ui';
   if (/function|smoke|sanity|positive|negative/.test(t)) return 'functional';

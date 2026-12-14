@@ -28,6 +28,8 @@ import { describeSchedule, scheduleInput } from '../run/schedule.js';
 import { MAX_SCHEDULES_PER_APP, ScheduleStore, type ScheduleRow } from '../run/scheduleStore.js';
 import { ScenarioStore, CaseExistsError } from '../scenarios/store.js';
 import { CASE_ID, PRIORITIES, TEST_TYPES } from '../docs/types.js';
+import { generateCases, estimateGenerate, idCode, type GenCase } from '../compiler/generate.js';
+import { documentText } from '../docs/text.js';
 import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, scenariosFromText, type Mapping, type ReadFile } from '../docs/wizard.js';
 import ExcelJS from 'exceljs';
 
@@ -594,6 +596,135 @@ export function createDashboard(deps: DashboardDeps) {
     const { tenantId } = stores(res);
     await db.query('DELETE FROM import_mappings WHERE tenant_id = $1 AND id = $2', [tenantId, z.string().uuid().parse(req.params.mid)]);
     res.json({ ok: true });
+  });
+
+  // ---- AI Test Generation: requirements in, draft test cases out (nothing runs until reviewed and approved) ----
+  const genSettings = z.object({
+    source: z.enum(['requirements', 'feature', 'document', 'prompt']).default('requirements'),
+    text: z.string().trim().min(20, 'Write at least a sentence or two of requirements.').max(60_000),
+    instructions: z.string().trim().max(2000).default(''),
+    types: z.array(z.enum(TEST_TYPES)).min(1).max(7),
+    coverage: z.enum(['basic', 'standard', 'comprehensive']).default('standard'),
+    modules: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
+    format: z.enum(['steps', 'bdd']).default('steps'),
+    language: z.enum(['english', 'hindi']).default('english'),
+  });
+  const genContext = async (res: Response, id: string, b: z.infer<typeof genSettings>) => {
+    const a = await stores(res).registry.getApplication(id);
+    const existing = await stores(res).scenarioStore.list(id);
+    return { a, existing, settings: { ...b, appName: a.name, existingTitles: existing.map((s) => s.title) } };
+  };
+  app.post('/api/apps/:id/generate/extract', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+    await stores(res).registry.getApplication(appId(req));
+    const body = req.body as Buffer;
+    if (!Buffer.isBuffer(body) || !body.length) throw new AuthError('No file was received.', 400);
+    let name = '';
+    try { name = decodeURIComponent(req.header('x-file-name') ?? ''); } catch { /* unnamed */ }
+    const ext = (/\.[A-Za-z0-9]{1,8}$/.exec(name)?.[0] ?? '').toLowerCase();
+    const ok: Record<string, (b: Buffer) => boolean> = { ...DOC_TYPES, '.txt': (b) => !b.subarray(0, 4096).includes(0) };
+    if (!ok[ext]) throw new AuthError('Use a Word (.docx), PDF, Excel (.xlsx), Markdown, text or CSV file.', 400);
+    if (!ok[ext]!(body)) throw new AuthError(`That file does not look like a real ${ext} file.`, 400);
+    let text = '';
+    try { text = await documentText(body, ext); } catch (e) { throw new AuthError(`The document could not be read: ${e instanceof Error ? e.message : String(e)}`, 400); }
+    if (text.length < 20) throw new AuthError('No readable text was found in that file. A scanned PDF has no text; copy the requirements in instead.', 400);
+    res.json({ text, chars: text.length, cut: text.length >= 60_000 });
+  });
+  app.post('/api/apps/:id/generate/estimate', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    const b = genSettings.parse(req.body ?? {});
+    const { settings } = await genContext(res, appId(req), b);
+    res.json({ estimate: estimateGenerate(settings, e.model), aiConfigured: e.aiConfigured, model: e.model });
+  });
+  const suggestIds = (cases: GenCase[], appName: string, taken: Set<string>) => {
+    const app3 = idCode(appName, 3);
+    return cases.map((c) => {
+      const prefix = `${app3}-${idCode(c.module, 4)}`;
+      let n = 1;
+      let id = '';
+      do { id = `${prefix}-${String(n).padStart(3, '0')}`; n++; } while (taken.has(id) && n < 1000);
+      taken.add(id);
+      return { ...c, id };
+    });
+  };
+  app.post('/api/apps/:id/generate', need(CAN_APPROVE), async (req, res) => {
+    const e = needEngine();
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
+    const id = appId(req);
+    const b = genSettings.extend({ confirm: z.literal(true) }).parse(req.body ?? {});
+    const { a, existing, settings } = await genContext(res, id, b);
+    let out;
+    try { out = await generateCases(e.makeLlm(), settings); }
+    catch (err) { throw new ConflictError(err instanceof Error ? err.message : String(err)); }
+    const cases = suggestIds(out.cases, a.name, new Set(existing.map((s) => s.id)));
+    const result = { requirements: out.requirements, cases, truncated: out.truncated };
+    const r = await db.query(
+      `INSERT INTO generation_batches (tenant_id, application_id, created_by, source, input_preview, settings, result, model, input_tokens, output_tokens, duration_ms)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11) RETURNING id, created_at`,
+      [me(res).tenantId, id, me(res).email, b.source, b.text.slice(0, 300), JSON.stringify({ ...b, text: undefined }), JSON.stringify(result), out.model, out.inputTokens, out.outputTokens, out.ms]);
+    const row = r.rows[0] as any;
+    res.json({ id: row.id, at: new Date(row.created_at).toISOString(), ...result, model: out.model, tokens: { input: out.inputTokens, output: out.outputTokens }, ms: out.ms, saved: [] });
+  });
+  const loadBatch = async (res: Response, appIdValue: string, bid: string) => {
+    const row = (await db.query(`SELECT * FROM generation_batches WHERE tenant_id = $1 AND application_id = $2 AND id = $3`, [me(res).tenantId, appIdValue, z.string().uuid().parse(bid)])).rows[0] as any;
+    if (!row) throw new NotFoundError('That generation was not found.');
+    return row;
+  };
+  app.get('/api/apps/:id/generate/batches', need(), async (req, res) => {
+    await stores(res).registry.getApplication(appId(req));
+    const rows = (await db.query(`SELECT id, created_by, source, input_preview, model, created_at, jsonb_array_length(result->'cases') AS n, cardinality(saved) AS s
+      FROM generation_batches WHERE tenant_id = $1 AND application_id = $2 ORDER BY created_at DESC LIMIT 15`, [me(res).tenantId, appId(req)])).rows as any[];
+    res.json({ batches: rows.map((r) => ({ id: r.id, by: r.created_by, source: r.source, preview: r.input_preview, model: r.model, at: new Date(r.created_at).toISOString(), cases: Number(r.n), saved: Number(r.s) })) });
+  });
+  app.get('/api/apps/:id/generate/:bid', need(), async (req, res) => {
+    const r = await loadBatch(res, appId(req), String(req.params.bid));
+    res.json({ id: r.id, at: new Date(r.created_at).toISOString(), ...r.result, settings: r.settings, model: r.model, tokens: { input: r.input_tokens, output: r.output_tokens }, ms: r.duration_ms, saved: r.saved });
+  });
+  app.post('/api/apps/:id/generate/:bid/save', need(CAN_APPROVE), async (req, res) => {
+    const { scenarioStore } = stores(res);
+    const id = appId(req);
+    const batch = await loadBatch(res, id, String(req.params.bid));
+    const b = z.object({ cases: z.array(z.object({
+      key: z.string().max(20), id: z.string().trim().toUpperCase().max(30), title: z.string().trim().min(3).max(120), module: z.string().trim().max(80).default('General'),
+      testType: z.enum(TEST_TYPES), priority: z.enum(PRIORITIES), preconditions: z.string().trim().max(500).default(''),
+      steps: stepRowsSchema, expected: z.string().trim().min(3).max(3000), tags: tagList.default([]),
+    })).min(1).max(100) }).parse(req.body ?? {});
+    const saved: string[] = [];
+    const skipped: { key: string; id: string; reason: string }[] = [];
+    for (const c of b.cases) {
+      if (!CASE_ID.test(c.id)) { skipped.push({ key: c.key, id: c.id, reason: 'The ID must look like FIN-AUTH-001: capital letters, a dash, then 1 to 3 digits.' }); continue; }
+      const rows = c.preconditions ? [{ action: `Preconditions: ${c.preconditions}`, data: '', expected: '' }, ...c.steps] : c.steps;
+      try {
+        await scenarioStore.create(id, c.id, {
+          title: c.title, section: c.module || 'General', steps: '', stepRows: rows, expected: c.expected,
+          priority: c.priority, testType: c.testType, tags: [...new Set([...c.tags, 'ai-generated'])].slice(0, 12),
+        }, me(res).email, `generated by AI (${batch.model})`, 'ai');
+        saved.push(c.key);
+      } catch (err) {
+        skipped.push({ key: c.key, id: c.id, reason: err instanceof CaseExistsError ? err.message : err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (saved.length) await db.query(`UPDATE generation_batches SET saved = (SELECT array_agg(DISTINCT x) FROM unnest(saved || $2::text[]) x) WHERE id = $1`, [batch.id, saved]);
+    res.json({ saved: saved.length, savedKeys: saved, skipped });
+  });
+  app.get('/api/apps/:id/generate/:bid/export.xlsx', need(), async (req, res) => {
+    const r = await loadBatch(res, appId(req), String(req.params.bid));
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Test Cases');
+    ws.columns = [
+      { header: 'ID', key: 'id', width: 16 }, { header: 'Case Description', key: 'title', width: 44 }, { header: 'Module', key: 'module', width: 20 },
+      { header: 'Preconditions', key: 'pre', width: 30 }, { header: 'Steps', key: 'steps', width: 70 }, { header: 'Expected', key: 'expected', width: 50 },
+      { header: 'Priority', key: 'priority', width: 10 }, { header: 'Test Type', key: 'type', width: 13 }, { header: 'Covers', key: 'covers', width: 14 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) ? "'" + v : v);
+    for (const c of r.result.cases as (GenCase & { id: string })[]) {
+      ws.addRow({ id: c.id, title: safe(c.title), module: safe(c.module), pre: safe(c.preconditions), steps: safe(c.steps.map((s, i) => `${i + 1}. ${s.action}${s.data ? ` Test data: ${s.data}.` : ''}${s.expected ? ` Expected: ${s.expected}` : ''}`).join('\n')),
+        expected: safe(c.expected), priority: c.priority, type: c.testType, covers: c.covers.join(', ') });
+    }
+    ws.getColumn('steps').alignment = { wrapText: true, vertical: 'top' };
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="AI generated test cases.xlsx"');
+    res.send(Buffer.from(await wb.xlsx.writeBuffer()));
   });
 
   app.post('/api/apps/:id/import', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {

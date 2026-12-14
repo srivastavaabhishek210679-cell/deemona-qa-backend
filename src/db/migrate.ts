@@ -414,6 +414,36 @@ export const migrations: { id: string; sql: string }[] = [
       );
     `,
   },
+  {
+    id: '014_ai_generation',
+    sql: `
+      ALTER TABLE scenarios DROP CONSTRAINT IF EXISTS scenarios_test_type_check;
+      ALTER TABLE scenarios ADD CONSTRAINT scenarios_test_type_check
+        CHECK (test_type IN ('functional','api','ui','integration','regression','security','other'));
+      ALTER TABLE scenarios DROP CONSTRAINT IF EXISTS scenarios_origin_check;
+      ALTER TABLE scenarios ADD CONSTRAINT scenarios_origin_check CHECK (origin IN ('import','manual','ai'));
+
+      -- Each AI generation and what it proposed. Nothing here runs; cases are copied to the
+      -- repository as drafts only when a person saves them.
+      CREATE TABLE generation_batches (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        created_by text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT 'requirements',
+        input_preview text NOT NULL DEFAULT '',
+        settings jsonb NOT NULL,
+        result jsonb NOT NULL,
+        model text NOT NULL DEFAULT '',
+        input_tokens integer NOT NULL DEFAULT 0,
+        output_tokens integer NOT NULL DEFAULT 0,
+        duration_ms integer NOT NULL DEFAULT 0,
+        saved text[] NOT NULL DEFAULT '{}',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX generation_batches_app ON generation_batches (application_id, created_at DESC);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {
