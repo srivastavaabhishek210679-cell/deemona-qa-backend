@@ -125,6 +125,12 @@ export function createDashboard(deps: DashboardDeps) {
   const tokenByAddress = new RateLimiter(30 * k, 3600_000);
   const tooMany = () => new AuthError('Too many attempts. Please wait a while and try again.', 429);
 
+  // For the host's health check (Render, load balancers). Before the address check on purpose:
+  // their probe arrives with the server's internal address. It reveals nothing.
+  app.get('/health', (_req, res) => {
+    res.type('text').send('ok');
+  });
+
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');

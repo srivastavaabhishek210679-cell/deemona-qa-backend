@@ -272,3 +272,9 @@ describe('onboarding: register application, test logins, import', () => {
     await upload(`/api/apps/${newId}/import`, Buffer.alloc(16 * 1024 * 1024, 65), 'big.md').expect(413);
   });
 });
+
+describe('health check', () => {
+  it('answers /health from any host, for the hosting platform', async () => {
+    await request(dash).get('/health').set('Host', '10.0.0.5:10000').expect(200);
+  });
+});
