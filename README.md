@@ -209,3 +209,14 @@ This repository is the backend (API, runner, AI, database). The dashboard page i
 ## Hosting on Render
 
 `Dockerfile` and `render.yaml` are included. The container carries Chrome, so the service needs a plan with about 2 GB of memory and a persistent disk (the blueprint asks for both). Create a Blueprint from this repository, type the secret values into Render yourself, then deploy `deemona-qa-frontend` and point its `QA_BACKEND_URL` at this service. Set `QA_PUBLIC_URL` here to the frontend's address. Runs on a server are headless; recording by hand is done on your own computer.
+
+## Moving your local data to Neon (or any Postgres)
+
+Your local database is in `./pgdata`. To copy it to an **empty** Postgres database:
+
+```powershell
+$env:TARGET_DATABASE_URL = "<the connection string from Neon>"
+npm run copy-db
+```
+
+It creates the tables, copies every row (cases, approved tests, runs, evidence, saved logins, people) and checks the row counts. The local data is not changed, and a failed copy leaves the target empty. Stored test logins are encrypted with `QA_MASTER_KEY`, so the server must use the **same** key as this computer. Then set `DATABASE_URL` to the same connection string on Render.
