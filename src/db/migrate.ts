@@ -451,6 +451,21 @@ export const migrations: { id: string; sql: string }[] = [
       ALTER TABLE scenarios ADD CONSTRAINT scenarios_origin_check CHECK (origin IN ('import','manual','ai','recorder'));
     `,
   },
+  {
+    id: '016_run_details',
+    sql: `
+      -- What each run was: its name, the suite it ran, the environment at the time, who started it,
+      -- and, for a re-run, the run it repeats. A re-run is a new run; the original is never changed.
+      ALTER TABLE runs ADD COLUMN name text NOT NULL DEFAULT '';
+      ALTER TABLE runs ADD COLUMN suite text NOT NULL DEFAULT '';
+      ALTER TABLE runs ADD COLUMN environment text NOT NULL DEFAULT '';
+      ALTER TABLE runs ADD COLUMN triggered_by text NOT NULL DEFAULT '';
+      ALTER TABLE runs ADD COLUMN rerun_of uuid REFERENCES runs(id) ON DELETE SET NULL;
+      ALTER TABLE runs ADD COLUMN plan jsonb NOT NULL DEFAULT '{}';
+      UPDATE runs r SET environment = a.environment FROM applications a WHERE a.id = r.application_id;
+      CREATE INDEX runs_tenant_created ON runs (tenant_id, created_at DESC);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

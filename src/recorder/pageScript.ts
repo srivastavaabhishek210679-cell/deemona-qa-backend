@@ -98,7 +98,9 @@ export const PAGE_SCRIPT = String.raw`(() => {
     if (el.tagName === 'SELECT' || el.tagName === 'OPTION') return; // recorded as a choice instead
     const role = roleOf(el);
     if (role === 'checkbox' || role === 'radio' || role === 'switch') {
-      setTimeout(() => send({ kind: 'check', target: describe(el), checked: el.checked === undefined ? el.getAttribute('aria-checked') === 'true' : !!el.checked }), 0);
+      // A native checkbox is already toggled when its click event runs; an ARIA one updates afterwards.
+      if (el.checked !== undefined) send({ kind: 'check', target: describe(el), checked: !!el.checked });
+      else setTimeout(() => send({ kind: 'check', target: describe(el), checked: el.getAttribute('aria-checked') === 'true' }), 0);
       return;
     }
     send({ kind: 'click', target: describe(el) });

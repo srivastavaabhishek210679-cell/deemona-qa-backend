@@ -64,7 +64,7 @@ export function composeDashboard(o: ComposeOptions) {
     const outcome = await runApplication({
       db: o.db, vault: o.vault, tenantId: r.tenantId, applicationId: r.applicationId, evidenceDir,
       ids: r.ids, sections: r.sections, inbox: o.inbox(), concurrency: r.concurrency ?? 1, scenarioTimeoutMs: 120_000,
-      headless: r.headless, trigger: r.trigger ?? 'dashboard', signal: r.signal, onResult: r.onResult, ...o.browserOpts(),
+      headless: r.headless, trigger: r.trigger ?? 'dashboard', meta: r.meta, signal: r.signal, onResult: r.onResult, ...o.browserOpts(),
     });
     try {
       const appRow = (await new TenantRegistry(o.db, o.vault, r.tenantId).listApplications()).find((a) => a.id === r.applicationId);

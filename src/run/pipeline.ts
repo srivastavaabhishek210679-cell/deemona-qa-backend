@@ -1,3 +1,4 @@
+import type { RunMeta } from '../orchestrator/runStore.js';
 import path from 'node:path';
 import { CompiledTestStore } from '../compiler/store.js';
 import { buildTestFunction, isPublicCase, needsSecondCompany, validateTestCode, wantsHumanJudgement } from '../compiler/validate.js';
@@ -34,6 +35,7 @@ export interface RunRequest {
   headless?: boolean;
   heal?: boolean;
   trigger?: string;
+  meta?: RunMeta;
   signal?: AbortSignal;
   onResult?: (r: ScenarioResult) => void;
 }
@@ -75,7 +77,7 @@ export async function runApplication(req: RunRequest): Promise<RunOutcome> {
   if (!scenarios.length) throw new Error('No scenarios match. Import a document first, or check the --ids / --section filter.');
   const compiled = await new CompiledTestStore(req.db, req.tenantId).currentFor(app.id);
   const runStore = new RunStore(req.db, req.tenantId);
-  const runId = await runStore.createRun(app.id, req.trigger ?? 'manual');
+  const runId = await runStore.createRun(app.id, req.trigger ?? 'manual', req.meta);
   await runStore.markStarted(runId);
 
   try {

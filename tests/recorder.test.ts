@@ -132,6 +132,7 @@ describe('live recorder', () => {
     await click('#pw'); await post('/api/recorder/input', { t: 'type', text: SECRET }).expect(200);
     await click('#otp'); await post('/api/recorder/input', { t: 'type', text: OTP }).expect(200);
     await click('#rem');
+    await until(async () => (await get('/api/recorder/state')).body.session.steps.some((x: any) => x.kind === 'check'));
     // A pause stops input and recording.
     await post('/api/recorder/pause').expect(200);
     await post('/api/recorder/input', { t: 'type', text: 'x' }).expect(409);

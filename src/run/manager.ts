@@ -1,3 +1,4 @@
+import type { RunMeta } from '../orchestrator/runStore.js';
 import type { ScenarioResult } from '../orchestrator/orchestrator.js';
 import type { RunOutcome } from './pipeline.js';
 
@@ -11,6 +12,7 @@ export type StartRun = (req: {
   /** Browsers at once. */
   concurrency?: number;
   trigger?: string;
+  meta?: RunMeta;
   signal: AbortSignal;
   onResult: (r: ScenarioResult) => void;
 }) => Promise<RunOutcome>;
@@ -59,9 +61,10 @@ export interface ManagedRun {
   ids?: string[];
   sections?: string[];
   headless: boolean;
+  meta?: RunMeta;
 }
 
-export type RunRequestInput = Pick<ManagedRun, 'tenantId' | 'applicationId' | 'applicationName' | 'total' | 'ids' | 'sections' | 'headless'> & {
+export type RunRequestInput = Pick<ManagedRun, 'tenantId' | 'applicationId' | 'applicationName' | 'total' | 'ids' | 'sections' | 'headless' | 'meta'> & {
   workers?: number;
   trigger?: 'dashboard' | 'schedule';
   scheduleName?: string;
@@ -137,6 +140,7 @@ export class RunManager {
       ids: input.ids,
       sections: input.sections,
       headless: input.headless,
+      meta: input.meta,
     };
     this.queue.push(run);
     this.pump();
@@ -209,6 +213,7 @@ export class RunManager {
           headless: run.headless,
           concurrency: run.workers,
           trigger: run.trigger === 'schedule' ? `schedule${run.scheduleName ? `: ${run.scheduleName}` : ''}` : 'dashboard',
+          meta: run.meta,
           signal: run.abort.signal,
           onResult: (r) => run.done.push({ id: r.scenarioId, status: r.status, message: r.message.slice(0, 300) }),
         });

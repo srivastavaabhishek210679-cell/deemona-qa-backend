@@ -1,16 +1,30 @@
 import type { Db } from '../db/index.js';
 import type { ResultSink, ScenarioResult } from './orchestrator.js';
 
+/** What a person or schedule said about a run when starting it. */
+export interface RunMeta {
+  name?: string;
+  /** e.g. "all", "type:functional", "tag:smoke", "module:Invoices", "custom", "rerun". */
+  suite?: string;
+  /** Email of the person, or "schedule: name". */
+  triggeredBy?: string;
+  rerunOf?: string;
+  /** What was asked for, so the run can be repeated or exported. */
+  plan?: { ids?: string[]; sections?: string[]; parallel?: number };
+}
+
 /** Saves run progress and results for one tenant. */
 export class RunStore {
   constructor(private readonly db: Db, private readonly tenantId: string) {}
 
-  async createRun(applicationId: string, trigger = 'manual'): Promise<string> {
+  async createRun(applicationId: string, trigger = 'manual', meta: RunMeta = {}): Promise<string> {
     const { rows } = await this.db.query<{ id: string }>(
-      `INSERT INTO runs (tenant_id, application_id, trigger)
-       SELECT $1, a.id, $3 FROM applications a WHERE a.tenant_id = $1 AND a.id = $2
+      `INSERT INTO runs (tenant_id, application_id, trigger, name, suite, environment, triggered_by, rerun_of, plan)
+       SELECT $1, a.id, $3, $4, $5, a.environment, $6,
+              (SELECT id FROM runs WHERE tenant_id = $1 AND id = $7::uuid), $8
+         FROM applications a WHERE a.tenant_id = $1 AND a.id = $2
        RETURNING id`,
-      [this.tenantId, applicationId, trigger],
+      [this.tenantId, applicationId, trigger, (meta.name ?? '').slice(0, 120), (meta.suite ?? '').slice(0, 80), (meta.triggeredBy ?? '').slice(0, 200), meta.rerunOf ?? null, JSON.stringify(meta.plan ?? {})],
     );
     if (!rows[0]) throw new Error('Application not found for this workspace.');
     return rows[0].id;

@@ -90,6 +90,7 @@ export class Scheduler {
     this.manager.enqueue({
       tenantId: s.tenantId, applicationId: s.applicationId, applicationName: s.applicationName, total: ids.length, ids,
       headless: false, workers: Math.min(s.parallel, this.opts.maxParallel ?? 4), trigger: 'schedule', scheduleName: s.name, scheduleId: s.id,
+      meta: { name: s.name, suite: 'all', triggeredBy: `schedule: ${s.name}`, plan: { ids, parallel: s.parallel } },
     });
     await noteSchedule(this.db, s.id, 'started', `Started with ${ids.length} approved case${ids.length === 1 ? '' : 's'}.`);
   }

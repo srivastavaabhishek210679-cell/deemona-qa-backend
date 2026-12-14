@@ -77,6 +77,28 @@ const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dash
 export type CaseState = 'not_compiled' | 'pending_review' | 'approved' | 'rejected';
 
 const COOKIE = 'qa_session';
+/** Roles that may run tests against an application marked production. */
+const CAN_RUN_PROD: Role[] = ['owner', 'admin', 'qa_lead'];
+const RUN_CONFIG_FORMAT = 'deemona-qa/run-config@1';
+/** A production run that has not been confirmed by typing the application's name. */
+class ProductionConfirmError extends Error {
+  constructor(readonly apps: string[], readonly appIds: string[] = []) {
+    super(`${apps.join(', ')} ${apps.length === 1 ? 'is a production application' : 'are production applications'}. Type the application's name to confirm the run.`);
+  }
+}
+const TYPE_LABEL: Record<string, string> = { functional: 'Functional', api: 'API', ui: 'UI', integration: 'Integration', regression: 'Regression', security: 'Security', other: 'Other' };
+/** How a suite is shown: "all" is the full regression, others name their filter. */
+export function suiteLabel(suite: string): string {
+  if (!suite || suite === 'all') return 'Full Regression';
+  if (suite === 'custom') return 'Selected cases';
+  if (suite === 'rerun') return 'Re-run';
+  const [k, ...r] = suite.split(':');
+  const v = r.join(':');
+  if (k === 'type') return TYPE_LABEL[v] ?? v;
+  if (k === 'tag') return v.charAt(0).toUpperCase() + v.slice(1);
+  if (k === 'priority') return v.charAt(0).toUpperCase() + v.slice(1) + ' priority';
+  return v || suite;
+}
 const CAN_RUN: Role[] = ['owner', 'admin', 'qa_lead', 'tester'];
 const CAN_APPROVE: Role[] = ['owner', 'admin', 'qa_lead'];
 const CAN_MANAGE: Role[] = ['owner', 'admin'];
@@ -93,7 +115,7 @@ const DOC_TYPES: Record<string, (b: Buffer) => boolean> = {
 const newApp = z.object({
   name: z.string().trim().min(2).max(80),
   baseUrl: z.string().trim().max(500).url().refine((u) => /^https?:\/\//i.test(u), 'Use an address starting with http:// or https://'),
-  environment: z.enum(['production', 'staging', 'development', 'other']).default('staging'),
+  environment: z.enum(['production', 'staging', 'uat', 'development', 'other']).default('staging'),
   stack: z.string().trim().max(200).optional(),
   loginPath: z.string().trim().max(200).regex(/^\//, 'The sign-in page path must start with /').default('/login'),
   successUrlContains: z.string().trim().max(200).optional(),
@@ -102,7 +124,7 @@ const newApp = z.object({
 const appPatch = z.object({
   name: z.string().trim().min(2).max(80).optional(),
   baseUrl: z.string().trim().max(500).url().refine((u) => /^https?:\/\//i.test(u), 'Use an address starting with http:// or https://').optional(),
-  environment: z.enum(['production', 'staging', 'development', 'other']).optional(),
+  environment: z.enum(['production', 'staging', 'uat', 'development', 'other']).optional(),
   description: z.string().trim().max(300).optional(),
   status: z.enum(['active', 'inactive', 'archived']).optional(),
 });
@@ -1116,44 +1138,298 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ active: publicActive(me(res).tenantId), maxParallel });
   });
 
-  app.post('/api/apps/:id/runs', need(CAN_RUN), async (req, res) => {
-    const { tenantId, registry, scenarioStore } = stores(res);
-    const id = appId(req);
-    const a = await registry.getApplication(id);
-    if (a.status !== 'active') {
-      throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
+  // ---- starting runs: suites, the production safeguard, and one place every start goes through ----
+  const runMetaSchema = {
+    name: z.string().trim().max(120).optional(),
+    suite: z.string().trim().max(80).optional(),
+    confirmProduction: z.string().max(200).optional(),
+    parallel: z.number().int().min(1).max(8).optional(),
+  };
+  /** Production runs need a senior role and the application's name typed back. */
+  const productionCheck = (res: Response, a: { name: string; environment: string }, typed?: string) => {
+    if (a.environment !== 'production') return;
+    if (!CAN_RUN_PROD.includes(me(res).role)) throw new AuthError(`${a.name} is a production application. Only owners, admins and QA leads can run tests against production.`, 403);
+    if ((typed ?? '').trim().toLowerCase() !== a.name.trim().toLowerCase()) throw new ProductionConfirmError([a.name]);
+  };
+  /** The cases with an approved test that a suite names. */
+  const suiteCases = async (res: Response, applicationId: string, suite: string) => {
+    const { scenarioStore, compiledStore } = stores(res);
+    const [list, compiled] = await Promise.all([scenarioStore.list(applicationId), compiledStore.currentFor(applicationId)]);
+    const approved = list.filter((c) => compiled.get(c.id)?.status === 'approved');
+    const [kind, ...rest] = suite.split(':');
+    const v = rest.join(':').toLowerCase();
+    if (kind === 'all') return approved;
+    if (kind === 'type') return approved.filter((c) => (c.testType ?? 'functional') === v);
+    if (kind === 'tag') return approved.filter((c) => (c.tags ?? []).some((t) => t.toLowerCase() === v));
+    if (kind === 'module') return approved.filter((c) => c.section.toLowerCase() === v);
+    if (kind === 'priority') return approved.filter((c) => (c.priority ?? 'medium') === v);
+    throw new ConflictError('Unknown test suite.');
+  };
+  const launch = async (res: Response, a: Awaited<ReturnType<TenantRegistry['getApplication']>>, o: {
+    ids?: string[]; sections?: string[]; suite?: string; name?: string; parallel?: number; headless?: boolean; rerunOf?: string; confirmProduction?: string;
+  }) => {
+    const { tenantId, scenarioStore } = stores(res);
+    if (a.status !== 'active') throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
+    productionCheck(res, a, o.confirmProduction);
+    if (manager.hasRunFor(tenantId, a.id)) throw new ConflictError(`A run of ${a.name} is already in progress or waiting. Wait for it or cancel it.`);
+    let ids = o.ids;
+    if (!ids && o.suite && o.suite !== 'custom' && o.suite !== 'rerun') {
+      ids = (await suiteCases(res, a.id, o.suite)).map((c) => c.id);
+      if (!ids.length) throw new AuthError('No case in this suite has an approved test yet.', 400);
     }
-    const body = z
-      .object({
-        ids: idList.optional(),
-        sections: z.array(z.string().min(1).max(80)).max(20).optional(),
-        headless: z.boolean().optional(),
-        parallel: z.number().int().min(1).max(8).optional(),
-      })
-      .parse(req.body ?? {});
-    if (manager.hasRunFor(tenantId, id)) {
-      res.status(409).json({ error: `A run of ${a.name} is already in progress or waiting. Wait for it or cancel it.` });
-      return;
-    }
-    const selected = selectScenarios(await scenarioStore.list(id), body.ids, body.sections);
-    if (!selected.length) {
-      res.status(400).json({ error: 'No cases match.' });
-      return;
-    }
-    let run;
+    const selected = selectScenarios(await scenarioStore.list(a.id), ids, o.sections);
+    if (!selected.length) throw new AuthError('No cases match.', 400);
+    const suite = o.suite ?? (o.ids ? 'custom' : o.sections?.length ? `module:${o.sections[0]}` : 'all');
+    const workers = Math.min(o.parallel ?? 1, maxParallel);
     try {
-      run = manager.enqueue({
-        tenantId, applicationId: a.id, applicationName: a.name, total: selected.length,
-        ids: body.ids, sections: body.sections, headless: body.headless ?? false, workers: Math.min(body.parallel ?? 1, maxParallel),
+      const run = manager.enqueue({
+        tenantId, applicationId: a.id, applicationName: a.name, total: selected.length, ids, sections: o.sections, headless: o.headless ?? false, workers,
+        meta: { name: o.name || `${a.name} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf, plan: { ids, sections: o.sections, parallel: workers } },
       });
+      return { started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers, application: a.name };
     } catch (e) {
-      if (e instanceof QueueFullError) {
-        res.status(409).json({ error: e.message });
-        return;
-      }
+      if (e instanceof QueueFullError) throw new ConflictError(e.message);
       throw e;
     }
-    res.status(202).json({ started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers });
+  };
+
+  app.post('/api/apps/:id/runs', need(CAN_RUN), async (req, res) => {
+    const { registry } = stores(res);
+    const a = await registry.getApplication(appId(req));
+    const body = z.object({ ids: idList.optional(), sections: z.array(z.string().min(1).max(80)).max(20).optional(), headless: z.boolean().optional(), ...runMetaSchema }).parse(req.body ?? {});
+    res.status(202).json(await launch(res, a, body));
+  });
+
+  // What a run would include, before starting it.
+  app.post('/api/apps/:id/runs/preview', need(CAN_RUN), async (req, res) => {
+    const { registry } = stores(res);
+    const a = await registry.getApplication(appId(req));
+    const b = z.object({ suite: z.string().max(80).default('all'), ids: idList.optional() }).parse(req.body ?? {});
+    const cases = b.ids ? (await stores(res).scenarioStore.list(a.id)).filter((c) => b.ids!.map((x) => x.toUpperCase()).includes(c.id.toUpperCase())) : await suiteCases(res, a.id, b.suite);
+    res.json({
+      count: cases.length, ids: cases.slice(0, 200).map((c) => c.id), environment: a.environment, status: a.status,
+      production: a.environment === 'production', canRunProduction: CAN_RUN_PROD.includes(me(res).role), busy: manager.hasRunFor(me(res).tenantId, a.id),
+    });
+  });
+
+  // The suites an application offers: everything approved, by type, by tag, by module.
+  app.get('/api/apps/:id/suites', need(), async (req, res) => {
+    const { registry } = stores(res);
+    const a = await registry.getApplication(appId(req));
+    const approved = await suiteCases(res, a.id, 'all');
+    const count = (f: (c: (typeof approved)[number]) => string[]) => {
+      const m = new Map<string, number>();
+      for (const c of approved) for (const k of f(c)) m.set(k, (m.get(k) ?? 0) + 1);
+      return [...m].sort((x, y) => y[1] - x[1]).map(([value, n]) => ({ value, count: n }));
+    };
+    res.json({
+      all: approved.length,
+      types: count((c) => [c.testType ?? 'functional']),
+      tags: count((c) => c.tags ?? []).slice(0, 30),
+      modules: count((c) => [c.section || 'General']).slice(0, 50),
+    });
+  });
+
+  // ---- Test Runs screen ----
+  const runRows = async (tenantId: string, appFilter: string | null, days: number) => {
+    const rows = (await db.query(
+      `SELECT * FROM (
+         SELECT r.id, r.application_id, a.name AS app_name, r.status, r.trigger, r.started_at, r.finished_at, r.created_at,
+                r.name, r.suite, COALESCE(NULLIF(r.environment, ''), a.environment) AS environment, r.triggered_by, r.rerun_of, r.plan,
+                ROW_NUMBER() OVER (ORDER BY r.created_at ASC, r.id) AS seq,
+                COALESCE(json_object_agg(c.status, c.n) FILTER (WHERE c.status IS NOT NULL), '{}'::json) AS counts
+           FROM runs r
+           JOIN applications a ON a.id = r.application_id
+           LEFT JOIN (SELECT run_id, status, count(*)::int AS n FROM run_results WHERE tenant_id = $1 GROUP BY run_id, status) c ON c.run_id = r.id
+          WHERE r.tenant_id = $1
+          GROUP BY r.id, a.name, a.environment
+       ) x WHERE created_at >= now() - make_interval(days => $2) AND ($3::uuid IS NULL OR application_id = $3::uuid)
+       ORDER BY created_at DESC LIMIT 5000`,
+      [tenantId, days, appFilter],
+    )).rows as any[];
+    const bySeq = new Map(rows.map((r) => [r.id as string, Number(r.seq)]));
+    return rows.map((r) => {
+      const c = r.counts as Record<string, number>;
+      const passed = c.pass ?? 0, failed = c.fail ?? 0, blocked = (c.blocked ?? 0) + (c.needs_review ?? 0), notRun = c.not_run ?? 0;
+      const lifecycle = r.status === 'running' || r.status === 'queued' || r.status === 'paused' ? 'in_progress' : r.status === 'failed' ? 'error' : r.status;
+      const result = lifecycle === 'in_progress' ? 'in_progress' : failed ? 'failed' : blocked ? 'blocked' : lifecycle === 'completed' && passed ? 'passed' : lifecycle === 'cancelled' ? 'cancelled' : lifecycle === 'error' ? 'error' : 'not_run';
+      const trig = String(r.trigger ?? '');
+      const suite = r.suite || ((r.plan?.ids?.length) ? 'custom' : 'all');
+      return {
+        id: r.id as string, number: Number(r.seq), code: 'RUN-' + String(r.seq).padStart(4, '0'), appId: r.application_id as string, appName: r.app_name as string,
+        name: r.name || `${r.app_name} – ${suiteLabel(r.rerun_of ? 'rerun' : suite)}`, suite: r.rerun_of ? 'rerun' : suite, suiteLabel: suiteLabel(r.rerun_of ? 'rerun' : suite),
+        environment: r.environment as string, total: passed + failed + blocked + notRun, passed, failed, blocked, notRun,
+        status: lifecycle as string, result, startedAt: new Date(r.started_at ?? r.created_at).toISOString(),
+        seconds: r.started_at && r.finished_at ? Math.round((new Date(r.finished_at).getTime() - new Date(r.started_at).getTime()) / 1000) : r.started_at && lifecycle === 'in_progress' ? Math.round((Date.now() - new Date(r.started_at).getTime()) / 1000) : null,
+        triggeredBy: (r.triggered_by as string) || (trig.startsWith('schedule') ? trig : trig === 'cli' ? 'command line' : ''),
+        by: r.rerun_of ? 'rerun' : trig.startsWith('schedule') ? 'schedule' : 'manual',
+        rerunOf: r.rerun_of ? { id: r.rerun_of as string, code: 'RUN-' + String(bySeq.get(r.rerun_of) ?? '?').padStart(4, '0') } : null,
+      };
+    });
+  };
+  type RunRow = Awaited<ReturnType<typeof runRows>>[number];
+
+  app.get('/api/test-runs', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const q = z.object({
+      app: uuid.optional().or(z.literal('')), days: z.coerce.number().int().min(1).max(365).default(30),
+      tab: z.enum(['all', 'mine', 'scheduled', 'progress', 'failed', 'completed']).default('all'),
+      q: z.string().max(100).default(''), suite: z.string().max(80).default(''), env: z.string().max(20).default(''),
+      status: z.string().max(20).default(''), by: z.enum(['', 'manual', 'schedule', 'rerun']).default(''),
+      page: z.coerce.number().int().min(1).default(1), size: z.coerce.number().int().min(5).max(100).default(10),
+    }).parse(req.query);
+    const appF = q.app || null;
+    if (appF) await stores(res).registry.getApplication(appF);
+    const apps = await stores(res).registry.listApplications();
+    const appById = new Map(apps.map((a) => [a.id, a]));
+    let rows: (RunRow & { scheduleId?: string; queueId?: string })[] = await runRows(tenantId, appF, q.days);
+    // Waiting in line: not in the database until they start.
+    const queued = manager.queuedFor(tenantId).filter((x) => x.kind === 'run' && (!appF || x.applicationId === appF)).map((x) => ({
+      id: x.id, queueId: x.id, number: 0, code: 'Queued', appId: x.applicationId, appName: x.applicationName, name: x.meta?.name || `${x.applicationName} – ${suiteLabel(x.meta?.suite ?? 'all')}`,
+      suite: x.meta?.suite ?? 'all', suiteLabel: suiteLabel(x.meta?.suite ?? 'all'), environment: appById.get(x.applicationId)?.environment ?? '',
+      total: x.total, passed: 0, failed: 0, blocked: 0, notRun: 0, status: 'queued', result: 'in_progress', startedAt: x.queuedAt, seconds: null,
+      triggeredBy: x.meta?.triggeredBy ?? (x.scheduleName ? `schedule: ${x.scheduleName}` : ''), by: x.meta?.rerunOf ? 'rerun' : x.trigger === 'schedule' ? 'schedule' : 'manual', rerunOf: null,
+    }));
+    // Coming up: the next time of each schedule.
+    const sched = (await db.query(
+      `SELECT s.id, s.name, s.next_run_at, s.application_id, a.name AS app_name, a.environment FROM schedules s JOIN applications a ON a.id = s.application_id
+        WHERE s.tenant_id = $1 AND s.enabled AND s.next_run_at IS NOT NULL AND a.status = 'active' AND ($2::uuid IS NULL OR s.application_id = $2::uuid) ORDER BY s.next_run_at LIMIT 200`,
+      [tenantId, appF],
+    )).rows.map((s: any) => ({
+      id: 'sched-' + s.id, scheduleId: s.id as string, number: 0, code: 'Scheduled', appId: s.application_id, appName: s.app_name, name: s.name, suite: 'all', suiteLabel: suiteLabel('all'),
+      environment: s.environment, total: 0, passed: 0, failed: 0, blocked: 0, notRun: 0, status: 'scheduled', result: 'scheduled',
+      startedAt: new Date(s.next_run_at).toISOString(), seconds: null, triggeredBy: `schedule: ${s.name}`, by: 'schedule', rerunOf: null,
+    }));
+    const all = [...queued, ...rows];
+    const kpi = {
+      total: rows.length,
+      passed: rows.filter((r) => r.result === 'passed').length,
+      failed: rows.filter((r) => r.result === 'failed').length,
+      blocked: rows.filter((r) => r.result === 'blocked').length,
+      inProgress: rows.filter((r) => r.status === 'in_progress').length + queued.length,
+      scheduled: sched.length,
+    };
+    const ql = q.q.trim().toLowerCase();
+    const filt = (list: typeof all) => list.filter((r) =>
+      (!ql || r.code.toLowerCase().includes(ql) || r.name.toLowerCase().includes(ql) || r.appName.toLowerCase().includes(ql)) &&
+      (!q.suite || r.suite === q.suite || (q.suite.startsWith('type:') && r.suite === q.suite)) &&
+      (!q.env || r.environment === q.env) &&
+      (!q.status || r.status === q.status || r.result === q.status) &&
+      (!q.by || r.by === q.by));
+    const base = filt(all);
+    const sbase = filt(sched as typeof all);
+    const email = me(res).email;
+    const tabs: Record<string, typeof all> = {
+      all: base, mine: base.filter((r) => r.triggeredBy === email), scheduled: sbase,
+      progress: base.filter((r) => r.status === 'in_progress' || r.status === 'queued'),
+      failed: base.filter((r) => r.result === 'failed'), completed: base.filter((r) => r.status === 'completed'),
+    };
+    const list = tabs[q.tab]!;
+    const done = rows.filter((r) => r.status === 'completed');
+    const last = done[0] ?? null;
+    // Pass rate per day for the last 7 days, from case results.
+    const offset = Math.min(840, Math.max(-840, Math.round(Number(req.query.offset) || 0)));
+    const trendRows = (await db.query(
+      `SELECT to_char(date_trunc('day', (rr.created_at AT TIME ZONE 'UTC') + make_interval(mins => $2)), 'YYYY-MM-DD') AS day, rr.status, count(*)::int AS n
+         FROM run_results rr JOIN runs r ON r.id = rr.run_id
+        WHERE rr.tenant_id = $1 AND rr.status IN ('pass','fail','blocked','needs_review') AND ($3::uuid IS NULL OR r.application_id = $3::uuid)
+          AND rr.created_at >= now() - interval '8 days'
+        GROUP BY 1, 2`, [tenantId, offset, appF])).rows as { day: string; status: string; n: number }[];
+    const today = new Date(Date.now() + offset * 60_000);
+    const trend = [];
+    for (let i = 6; i >= 0; i--) {
+      const day = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i)).toISOString().slice(0, 10);
+      const pass = trendRows.filter((t) => t.day === day && t.status === 'pass').reduce((x, t) => x + t.n, 0);
+      const tot = trendRows.filter((t) => t.day === day).reduce((x, t) => x + t.n, 0);
+      trend.push({ day, pass, total: tot, rate: tot ? Math.round((pass / tot) * 1000) / 10 : null });
+    }
+    res.json({
+      kpi, counts: Object.fromEntries(Object.entries(tabs).map(([k, v]) => [k, v.length])),
+      total: list.length, page: q.page, size: q.size, rows: list.slice((q.page - 1) * q.size, q.page * q.size),
+      lastRun: last && { id: last.id, code: last.code, name: last.name, passed: last.passed, failed: last.failed, blocked: last.blocked, notRun: last.notRun, total: last.total, startedAt: last.startedAt },
+      trend, canRunProduction: CAN_RUN_PROD.includes(me(res).role), maxParallel,
+    });
+  });
+
+  // Re-run the failed and blocked cases of chosen runs. Each becomes a new run linked to the one it repeats.
+  app.post('/api/test-runs/rerun', need(CAN_RUN), async (req, res) => {
+    const { tenantId, registry, scenarioStore } = stores(res);
+    const b = z.object({ runIds: z.array(uuid).min(1).max(25), confirmProduction: z.record(z.string(), z.string().max(200)).default({}) }).parse(req.body ?? {});
+    const src = (await db.query(
+      `SELECT r.id, r.application_id, r.created_at, (SELECT count(*) FROM runs r2 WHERE r2.tenant_id = $1 AND (r2.created_at, r2.id) <= (r.created_at, r.id))::int AS seq,
+              ARRAY(SELECT scenario_external_id FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review') ORDER BY scenario_external_id) AS ids
+         FROM runs r WHERE r.tenant_id = $1 AND r.id = ANY($2::uuid[]) ORDER BY r.created_at DESC`,
+      [tenantId, b.runIds])).rows as { id: string; application_id: string; seq: number; ids: string[] }[];
+    if (!src.length) throw new NotFoundError('Those runs were not found.');
+    const byApp = new Map<string, typeof src>();
+    for (const r of src) byApp.set(r.application_id, [...(byApp.get(r.application_id) ?? []), r]);
+    const apps = new Map<string, Awaited<ReturnType<typeof registry.getApplication>>>();
+    for (const id of byApp.keys()) apps.set(id, await registry.getApplication(id));
+    // Check production before starting anything, so a re-run never half-starts.
+    const prod = [...apps.values()].filter((a) => a.environment === 'production');
+    if (prod.length && !CAN_RUN_PROD.includes(me(res).role)) throw new AuthError(`${prod.map((a) => a.name).join(', ')} ${prod.length === 1 ? 'is a production application' : 'are production applications'}. Only owners, admins and QA leads can run tests against production.`, 403);
+    const unconfirmed = prod.filter((a) => (b.confirmProduction[a.id] ?? '').trim().toLowerCase() !== a.name.trim().toLowerCase());
+    if (unconfirmed.length) throw new ProductionConfirmError(unconfirmed.map((a) => a.name), unconfirmed.map((a) => a.id));
+    const started: { application: string; cases: number; from: string[] }[] = [];
+    const skipped: { application: string; reason: string }[] = [];
+    for (const [appIdV, runs] of byApp) {
+      const a = apps.get(appIdV)!;
+      const codes = runs.map((r) => 'RUN-' + String(r.seq).padStart(4, '0'));
+      const exists = new Set((await scenarioStore.list(a.id)).map((c) => c.id));
+      const ids = [...new Set(runs.flatMap((r) => r.ids))].filter((i) => exists.has(i));
+      if (!ids.length) { skipped.push({ application: a.name, reason: `${codes.join(', ')} had no failed or blocked cases.` }); continue; }
+      try {
+        await launch(res, a, { ids, suite: 'rerun', name: `Re-run failed: ${codes.join(', ')}`.slice(0, 120), rerunOf: runs[0]!.id, confirmProduction: a.name, parallel: 1 });
+        started.push({ application: a.name, cases: ids.length, from: codes });
+      } catch (e) {
+        skipped.push({ application: a.name, reason: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    res.json({ started, skipped });
+  });
+
+  // Run the same cases again, as a new run.
+  app.post('/api/test-runs/:id/repeat', need(CAN_RUN), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const b = z.object({ confirmProduction: z.string().max(200).optional() }).parse(req.body ?? {});
+    const r = (await db.query(`SELECT application_id, name, suite, plan FROM runs WHERE tenant_id = $1 AND id = $2`, [tenantId, uuid.parse(req.params.id)])).rows[0] as any;
+    if (!r) throw new NotFoundError('Run not found.');
+    const a = await registry.getApplication(r.application_id);
+    const plan = r.plan ?? {};
+    // The same cases as before (not the suite as it is today), under the same suite name.
+    res.status(202).json(await launch(res, a, { ids: plan.ids, sections: plan.sections, suite: r.suite || (plan.ids ? 'custom' : 'all'), name: r.name || undefined, parallel: plan.parallel, confirmProduction: b.confirmProduction }));
+  });
+
+  // A run's configuration as a file, and starting a run from such a file.
+  app.get('/api/test-runs/:id/config', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const r = (await db.query(`SELECT r.name, r.suite, r.plan, a.id AS app_id, a.name AS app_name, a.environment FROM runs r JOIN applications a ON a.id = r.application_id WHERE r.tenant_id = $1 AND r.id = $2`, [tenantId, uuid.parse(req.params.id)])).rows[0] as any;
+    if (!r) throw new NotFoundError('Run not found.');
+    const cfg = { format: RUN_CONFIG_FORMAT, application: { id: r.app_id, name: r.app_name, environment: r.environment }, name: r.name, suite: r.suite || (r.plan?.ids ? 'custom' : 'all'), ids: r.plan?.ids ?? null, sections: r.plan?.sections ?? null, parallel: r.plan?.parallel ?? 1 };
+    res.setHeader('Content-Disposition', `attachment; filename="run-config-${String(r.app_name).replace(/[^\w-]+/g, '-').slice(0, 40)}.json"`);
+    res.type('application/json').send(JSON.stringify(cfg, null, 2));
+  });
+  app.post('/api/test-runs/import', need(CAN_RUN), async (req, res) => {
+    const { registry } = stores(res);
+    const b = z.object({
+      config: z.object({
+        format: z.literal(RUN_CONFIG_FORMAT), application: z.object({ id: z.string().max(60).optional(), name: z.string().max(200) }),
+        name: z.string().max(120).default(''), suite: z.string().max(80).default('all'), ids: idList.nullable().optional(),
+        sections: z.array(z.string().min(1).max(80)).max(20).nullable().optional(), parallel: z.number().int().min(1).max(8).default(1),
+      }),
+      appId: uuid.optional(), confirmProduction: z.string().max(200).optional(), dryRun: z.boolean().default(false),
+    }).parse(req.body ?? {});
+    const c = b.config;
+    const apps = await registry.listApplications();
+    const a0 = (b.appId && apps.find((x) => x.id === b.appId)) || apps.find((x) => x.id === c.application.id) || apps.find((x) => x.name.toLowerCase() === c.application.name.toLowerCase());
+    if (!a0) throw new NotFoundError(`No application called ${c.application.name} in this workspace. Choose one.`);
+    const a = await registry.getApplication(a0.id);
+    if (b.dryRun) {
+      const cases = c.ids ? c.ids : (await suiteCases(res, a.id, c.suite === 'custom' || c.suite === 'rerun' ? 'all' : c.suite)).map((x) => x.id);
+      res.json({ application: { id: a.id, name: a.name, environment: a.environment }, name: c.name, suite: c.suite, suiteLabel: suiteLabel(c.suite), cases: cases.length, parallel: c.parallel });
+      return;
+    }
+    res.status(202).json(await launch(res, a, { ids: c.ids ?? undefined, sections: c.sections ?? undefined, suite: c.ids ? (c.suite === 'rerun' ? 'custom' : c.suite) : c.suite, name: c.name || undefined, parallel: c.parallel, confirmProduction: b.confirmProduction }));
   });
 
   app.post('/api/active/cancel', need(CAN_RUN), (_req, res) => {
@@ -1704,6 +1980,8 @@ export function createDashboard(deps: DashboardDeps) {
       res.status(400).json({ error: 'Invalid input.', details: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`) });
     } else if (err instanceof ConflictError) {
       res.status(409).json({ error: err.message });
+    } else if (err instanceof ProductionConfirmError) {
+      res.status(428).json({ error: err.message, confirmProduction: err.apps, confirmProductionIds: err.appIds });
     } else if ((err as { type?: string })?.type === 'entity.too.large') {
       res.status(413).json({ error: 'That file is too large (the limit is 15 MB).' });
     } else if ((err as { type?: string })?.type === 'entity.parse.failed') {
