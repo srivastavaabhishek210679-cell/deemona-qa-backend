@@ -32,6 +32,9 @@ import { generateCases, estimateGenerate, idCode, type GenCase } from '../compil
 import { documentText } from '../docs/text.js';
 import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, scenariosFromText, type Mapping, type ReadFile } from '../docs/wizard.js';
 import ExcelJS from 'exceljs';
+import { LiveRecorder, RecorderError, availableBrowsers, type LiveSession } from '../recorder/live.js';
+import { codeFor, stepRowsFor } from '../recorder/steps.js';
+import { aiInsights, basicInsights } from '../recorder/insights.js';
 
 export type { StartRun } from '../run/manager.js';
 
@@ -60,6 +63,8 @@ export interface DashboardDeps {
   blockPrivateTargets?: boolean;
   /** Multiplies every attempt limit. Only tests raise it. */
   rateLimitScale?: number;
+  /** Runs the Test Recorder's browser on this server. Without it the recorder page says it is not available. */
+  liveRecorder?: LiveRecorder;
 }
 
 const uuid = z.string().uuid();
@@ -318,7 +323,7 @@ export function createDashboard(deps: DashboardDeps) {
   // ---- page ----
   app.get('/', async (_req, res, next) => {
     try {
-      res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+      res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
       let page: string;
       try {
         page = await readFile(PAGE, 'utf8');
@@ -1271,6 +1276,152 @@ export function createDashboard(deps: DashboardDeps) {
     await recordingStore.save(id, { scenarioId: p.caseId, steps: p.steps, mustProve: body.mustProve, loginLabel: p.loginLabel });
     pending.drop(tenantId, id, cid);
     res.json({ saved: true });
+  });
+
+
+  // ---- Test Recorder: a browser on this server, shown and driven from the page ----
+  const live = deps.liveRecorder;
+  const needLive = () => {
+    if (!live) throw new ConflictError('The Test Recorder is not available on this copy.');
+    return live;
+  };
+  const recWrap = async (fn: () => Promise<unknown>) => {
+    try { return await fn(); } catch (e) { if (e instanceof RecorderError) throw new ConflictError(e.message); throw e; }
+  };
+  const recView = (s: LiveSession | null) => s && {
+    id: s.id, state: s.state, error: s.error, appId: s.input.appId, appName: s.input.appName, startUrl: s.input.url,
+    browser: s.input.browser, mode: s.input.mode, options: s.input.options, loginLabel: s.input.login?.label ?? null,
+    viewport: s.viewport, url: s.url, title: s.title, elapsedMs: s.elapsedMs, frameSeq: s.frameSeq,
+    steps: s.steps.map(({ target, ...x }) => x), shots: s.shots.map((x) => ({ n: x.n, at: x.at, url: x.url })),
+    insights: s.insights, code: codeFor(s.steps),
+  };
+  const mySession = (res: Response) => {
+    const s = needLive().get(me(res).tenantId, me(res).userId);
+    if (!s) throw new NotFoundError('There is no recording. Start one.');
+    return s;
+  };
+  app.get('/api/recorder', need(CAN_APPROVE), async (_req, res) => {
+    const e = deps.engine;
+    res.json({
+      available: Boolean(live), browsers: live ? availableBrowsers() : [], aiConfigured: Boolean(e?.aiConfigured), model: e?.model ?? null,
+      session: live ? recView(live.get(me(res).tenantId, me(res).userId)) : null,
+    });
+  });
+  app.post('/api/recorder/start', need(CAN_APPROVE), async (req, res) => {
+    const l = needLive();
+    const { tenantId, registry } = stores(res);
+    const b = z.object({
+      appId: uuid, url: z.string().trim().min(1).max(2000), browser: z.enum(['chrome', 'firefox', 'webkit']).default('chrome'),
+      mode: z.enum(['web', 'mobile']).default('web'), loginLabel: z.string().min(1).max(40).optional(),
+      options: z.object({ captureData: z.boolean().default(true), screenshots: z.boolean().default(true), waitForLoad: z.boolean().default(true) }).default({ captureData: true, screenshots: true, waitForLoad: true }),
+    }).parse(req.body ?? {});
+    const a = await registry.getApplication(b.appId);
+    if (a.status === 'inactive' || a.status === 'archived') throw new ConflictError(`${a.name} is ${a.status}. Make it active to record.`);
+    if (!availableBrowsers().includes(b.browser)) throw new ConflictError('That browser is not installed on this server.');
+    let login: { label: string; logins: Awaited<ReturnType<TenantRegistry['loadLoginsForRun']>>; recipe: typeof a.loginRecipe } | undefined;
+    if (b.loginLabel) {
+      const logins = await registry.loadLoginsForRun(a.id);
+      if (!logins[b.loginLabel]) throw new ConflictError('That test login is not saved for this application.');
+      login = { label: b.loginLabel, logins, recipe: a.loginRecipe };
+    }
+    let url: string;
+    try { url = new URL(b.url, a.baseUrl).href; } catch { throw new ConflictError('That address is not valid.'); }
+    const s = await recWrap(() => l.start({ tenantId, userId: me(res).userId, appId: a.id, appName: a.name, baseUrl: a.baseUrl, url, browser: b.browser, mode: b.mode, options: b.options, login })) as LiveSession;
+    res.status(201).json({ session: recView(s) });
+  });
+  app.get('/api/recorder/state', need(CAN_APPROVE), async (_req, res) => {
+    res.json({ session: recView(mySession(res)) });
+  });
+  app.get('/api/recorder/frame', need(CAN_APPROVE), async (req, res) => {
+    const s = mySession(res);
+    const after = Number(req.query.after ?? -1);
+    if (!s.frame || s.frameSeq === after) { res.status(204).end(); return; }
+    res.setHeader('X-Frame-Seq', String(s.frameSeq));
+    res.type('jpeg').send(s.frame);
+  });
+  const action = z.discriminatedUnion('t', [
+    z.object({ t: z.enum(['click', 'dbl']), x: z.number(), y: z.number() }),
+    z.object({ t: z.literal('wheel'), dy: z.number() }),
+    z.object({ t: z.literal('type'), text: z.string().min(1).max(500) }),
+    z.object({ t: z.literal('key'), key: z.string().min(1).max(20), mods: z.array(z.string().max(10)).max(3).optional() }),
+    z.object({ t: z.literal('goto'), url: z.string().min(1).max(2000) }),
+    z.object({ t: z.literal('back') }), z.object({ t: z.literal('reload') }),
+  ]);
+  app.post('/api/recorder/input', need(CAN_APPROVE), async (req, res) => {
+    const s = mySession(res);
+    const a = action.parse(req.body ?? {});
+    await recWrap(() => s.act(a as never));
+    res.json({ ok: true, steps: s.steps.length });
+  });
+  app.post('/api/recorder/:verb', need(CAN_APPROVE), async (req, res, next) => {
+    const verb = String(req.params.verb);
+    if (!['pause', 'resume', 'restart', 'stop', 'discard', 'screenshot', 'steps', 'insights', 'save'].includes(verb)) { next(); return; }
+    const { tenantId } = stores(res);
+    if (verb === 'discard') { await needLive().discard(tenantId, me(res).userId); res.json({ ok: true }); return; }
+    const s = mySession(res);
+    if (verb === 'pause') s.pause();
+    else if (verb === 'resume') s.resume();
+    else if (verb === 'restart') await recWrap(() => s.restart());
+    else if (verb === 'stop') { await s.ready; await s.stop(); }
+    else if (verb === 'screenshot') await recWrap(() => s.capture());
+    else if (verb === 'steps') {
+      const op = z.discriminatedUnion('op', [
+        z.object({ op: z.literal('delete'), id: z.number().int() }),
+        z.object({ op: z.literal('move'), id: z.number().int(), dir: z.union([z.literal(-1), z.literal(1)]) }),
+        z.object({ op: z.literal('label'), id: z.number().int(), label: z.string().trim().min(1).max(160) }),
+        z.object({ op: z.literal('value'), id: z.number().int(), value: z.string().max(500) }),
+        z.object({ op: z.literal('assert'), by: z.enum(['text', 'url']), value: z.string().trim().min(1).max(200), after: z.number().int().optional() }),
+      ]).parse(req.body ?? {});
+      if (s.state === 'starting') throw new ConflictError('The recording is still starting.');
+      await recWrap(async () => s.edit(op as never));
+    } else if (verb === 'insights') {
+      if (!s.steps.length) throw new ConflictError('Nothing is recorded yet.');
+      const e = deps.engine;
+      if (e?.aiConfigured) {
+        try { s.insights = await aiInsights(e.makeLlm(), s.steps, s.input.appName, s.title); }
+        catch (err) { s.insights = { ...basicInsights(s.steps, s.input.appName), model: null }; res.json({ session: recView(s), warning: `The AI could not be reached (${err instanceof Error ? err.message.split('\n')[0] : err}). A basic summary is shown instead.` }); return; }
+      } else s.insights = basicInsights(s.steps, s.input.appName);
+    } else if (verb === 'save') {
+      const { registry, scenarioStore, recordingStore } = stores(res);
+      if (s.state === 'starting') throw new ConflictError('The recording is still starting.');
+      if (!s.steps.some((x) => x.kind !== 'goto' && x.kind !== 'wait')) throw new ConflictError('Record at least one action before saving.');
+      const b = z.object({
+        id: z.string().trim().toUpperCase().max(30).optional(), title: z.string().trim().min(3).max(120), module: z.string().trim().max(80).default('General'),
+        testType: z.enum(TEST_TYPES).default('functional'), priority: z.enum(PRIORITIES).default('medium'),
+        description: z.string().trim().max(600).default(''), expected: z.string().trim().min(3).max(3000),
+      }).parse(req.body ?? {});
+      const a = await registry.getApplication(s.input.appId);
+      const taken = new Set((await scenarioStore.list(a.id)).map((x) => x.id.toUpperCase()));
+      let cid = b.id;
+      if (cid) {
+        if (!CASE_ID.test(cid)) throw new ConflictError('The ID must look like FIN-AUTH-001: capital letters, a dash, then 1 to 3 digits.');
+        if (taken.has(cid)) throw new ConflictError(`${cid} already exists. Choose another ID.`);
+      } else {
+        const prefix = `${idCode(a.name, 3)}-${idCode(b.module || 'General', 4)}`;
+        let n = 1;
+        do { cid = `${prefix}-${String(n).padStart(3, '0')}`; n++; } while (taken.has(cid) && n < 1000);
+      }
+      const rows = stepRowsFor(s.steps, s.input.options.captureData);
+      await scenarioStore.create(a.id, cid!, {
+        title: b.title, section: b.module || 'General', steps: '', stepRows: b.description ? [{ action: `Preconditions: ${b.description}`, data: '', expected: '' }, ...rows] : rows,
+        expected: b.expected, priority: b.priority, testType: b.testType, tags: ['recorded'],
+      }, me(res).email, `recorded in ${s.input.browser === 'chrome' ? 'Chrome' : s.input.browser} (${s.input.mode})`, 'recorder');
+      // The recorded code goes with the case: the AI uses it when it writes the test.
+      await recordingStore.save(a.id, { scenarioId: cid!, steps: codeFor(s.steps), mustProve: b.expected, loginLabel: s.input.login?.label ?? '' });
+      for (const shot of s.shots.slice(0, 20)) {
+        await db.query(`INSERT INTO case_attachments (tenant_id, application_id, external_id, name, mime, size, data, uploaded_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [tenantId, a.id, cid, `recording-screenshot-${shot.n}.jpg`, 'image/jpeg', shot.jpeg.length, shot.jpeg, me(res).email]);
+      }
+      res.json({ saved: true, caseId: cid, appId: a.id, session: recView(s) });
+      return;
+    }
+    res.json({ session: recView(s) });
+  });
+  app.get('/api/recorder/shots/:n', need(CAN_APPROVE), async (req, res) => {
+    const s = mySession(res);
+    const shot = s.shots.find((x) => x.n === Number(req.params.n));
+    if (!shot) throw new NotFoundError('No such screenshot.');
+    res.type('jpeg').send(shot.jpeg);
   });
 
   // ---- visual checks: reference screenshots ----

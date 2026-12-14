@@ -13,7 +13,7 @@ export interface StoredScenario {
   priority?: Priority;
   testType?: TestType;
   tags?: string[];
-  origin?: 'import' | 'manual' | 'ai';
+  origin?: 'import' | 'manual' | 'ai' | 'recorder';
   updatedAt?: string;
   createdAt?: string;
   /** Steps as rows, when a person wrote them in the dashboard. */
@@ -198,7 +198,7 @@ export class ScenarioStore {
   }
 
   /** A case typed in the dashboard rather than imported. */
-  async create(applicationId: string, id: string, input: CaseInput, by: string, change = 'created', origin: 'manual' | 'ai' = 'manual'): Promise<StoredScenario> {
+  async create(applicationId: string, id: string, input: CaseInput, by: string, change = 'created', origin: 'manual' | 'ai' | 'recorder' = 'manual'): Promise<StoredScenario> {
     return this.db.tx(async (t) => {
       const exists = await t.query('SELECT 1 FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3', [this.tenantId, applicationId, id]);
       if (exists.rows[0]) throw new CaseExistsError(`A case with ID ${id} already exists in this application.`);

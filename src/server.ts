@@ -15,7 +15,7 @@ async function main() {
   const applied = await migrate(db);
   if (applied.length) console.log(`Applied migrations: ${applied.join(', ')}`);
 
-  const { app, mailer, publicUrl } = composeDashboard({
+  const { app, mailer, publicUrl, liveRecorder } = composeDashboard({
     db, vault, config: cfg, dataDir: process.env.QA_DATA_DIR ?? './qa-data', port: cfg.PORT,
     inbox: () => (cfg.RESEND_API_KEY && cfg.QA_INBOX_DOMAIN ? new ResendInbox({ apiKey: cfg.RESEND_API_KEY, domain: cfg.QA_INBOX_DOMAIN }) : new MissingInbox()),
     browserOpts: () => ({ chromePath: cfg.QA_CHROME_PATH, noSandbox: Boolean(cfg.QA_NO_SANDBOX) }),
@@ -27,6 +27,7 @@ async function main() {
 
   const shutdown = async () => {
     server.close();
+    await liveRecorder.shutdown();
     await db.close();
     process.exit(0);
   };

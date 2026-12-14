@@ -444,6 +444,13 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX generation_batches_app ON generation_batches (application_id, created_at DESC);
     `,
   },
+  {
+    id: '015_recorder_origin',
+    sql: `
+      ALTER TABLE scenarios DROP CONSTRAINT IF EXISTS scenarios_origin_check;
+      ALTER TABLE scenarios ADD CONSTRAINT scenarios_origin_check CHECK (origin IN ('import','manual','ai','recorder'));
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {
