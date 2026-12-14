@@ -872,6 +872,69 @@ export function createDashboard(deps: DashboardDeps) {
     });
   });
 
+  // ---- overview: results over time, and the latest runs across every application ----
+  const recentRuns = async (tenantId: string, limit: number) => {
+    const rows = (
+      await db.query(
+        `SELECT * FROM (
+           SELECT r.id, r.application_id, a.name AS app_name, r.status, r.trigger, r.started_at, r.finished_at, r.created_at,
+                  ROW_NUMBER() OVER (ORDER BY r.created_at ASC, r.id) AS seq,
+                  COALESCE(json_object_agg(c.status, c.n) FILTER (WHERE c.status IS NOT NULL), '{}'::json) AS counts
+             FROM runs r
+             JOIN applications a ON a.id = r.application_id
+             LEFT JOIN (SELECT run_id, status, count(*)::int AS n FROM run_results GROUP BY run_id, status) c ON c.run_id = r.id
+            WHERE r.tenant_id = $1
+            GROUP BY r.id, a.name
+         ) x ORDER BY created_at DESC LIMIT $2`,
+        [tenantId, limit],
+      )
+    ).rows as any[];
+    return rows.map((r) => ({
+      id: r.id, number: Number(r.seq), applicationId: r.application_id, applicationName: r.app_name,
+      status: r.status, trigger: r.trigger, counts: r.counts,
+      at: new Date(r.started_at ?? r.created_at).toISOString(),
+      seconds: r.started_at && r.finished_at ? Math.round((new Date(r.finished_at).getTime() - new Date(r.started_at).getTime()) / 1000) : null,
+    }));
+  };
+
+  app.get('/api/runs', need(), async (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    res.json({ runs: await recentRuns(me(res).tenantId, limit) });
+  });
+
+  app.get('/api/overview', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const days = Math.min(365, Math.max(1, Math.floor(Number(req.query.days) || 7)));
+    // Days are cut at the viewer's midnight, not the server's.
+    const offset = Math.min(840, Math.max(-840, Math.round(Number(req.query.offset) || 0)));
+    const rows = (
+      await db.query(
+        `SELECT to_char(date_trunc('day', (rr.created_at AT TIME ZONE 'UTC') + make_interval(mins => $3)), 'YYYY-MM-DD') AS day,
+                rr.status, count(*)::int AS n
+           FROM run_results rr
+          WHERE rr.tenant_id = $1 AND rr.status IN ('pass','fail','blocked')
+            AND (rr.created_at AT TIME ZONE 'UTC') + make_interval(mins => $3)
+                >= date_trunc('day', (now() AT TIME ZONE 'UTC') + make_interval(mins => $3)) - make_interval(days => $2 - 1)
+          GROUP BY 1, 2`,
+        [tenantId, days, offset],
+      )
+    ).rows as { day: string; status: string; n: number }[];
+    const byDay = new Map<string, { pass: number; fail: number }>();
+    for (const r of rows) {
+      const d = byDay.get(r.day) ?? { pass: 0, fail: 0 };
+      if (r.status === 'pass') d.pass += r.n; else d.fail += r.n;
+      byDay.set(r.day, d);
+    }
+    // One entry for every day in the range, including quiet ones.
+    const today = new Date(Date.now() + offset * 60_000);
+    const trend = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const day = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i)).toISOString().slice(0, 10);
+      trend.push({ day, ...(byDay.get(day) ?? { pass: 0, fail: 0 }) });
+    }
+    res.json({ days, trend, recent: await recentRuns(tenantId, 6) });
+  });
+
   // The full report for one run, the same page "qa run" writes to disk.
   app.get('/report/:runId', need(), async (req, res) => {
     const runId = uuid.parse(req.params.runId);

@@ -278,3 +278,31 @@ describe('health check', () => {
     await request(dash).get('/health').set('Host', '10.0.0.5:10000').expect(200);
   });
 });
+
+describe('overview', () => {
+  it('returns one entry per day, the latest runs with their numbers, and only this workspace\'s data', async () => {
+    const rs = new RunStore(db, tenantId);
+    const id = await rs.createRun(appId, 'schedule:nightly');
+    await rs.markStarted(id);
+    await rs.sinkFor(id).record({ scenarioId: 'SMOKE-03', title: 'Invoice', status: 'pass', message: '', durationMs: 5, evidence: [] });
+    await rs.sinkFor(id).record({ scenarioId: 'SMOKE-02', title: 'Pages', status: 'fail', message: 'x', durationMs: 5, evidence: [] });
+    await rs.markFinished(id, 'completed');
+    const res = await request(dash).get('/api/overview?days=7&offset=330').set('Host', HOST).set('Cookie', cookie).expect(200);
+    expect(res.body.days).toBe(7);
+    expect(res.body.trend).toHaveLength(7);
+    const total = res.body.trend.reduce((a: any, d: any) => ({ pass: a.pass + d.pass, fail: a.fail + d.fail }), { pass: 0, fail: 0 });
+    expect(total.pass).toBeGreaterThanOrEqual(1);
+    expect(total.fail).toBeGreaterThanOrEqual(1);
+    const run = res.body.recent.find((r: any) => r.id === id);
+    expect(run.applicationName).toBe('Finance OS');
+    expect(run.trigger).toBe('schedule:nightly');
+    expect(run.counts).toEqual({ pass: 1, fail: 1 });
+    expect(run.number).toBeGreaterThanOrEqual(1);
+    // Another workspace sees none of it.
+    const other = await request(dash).get('/api/overview?days=7').set('Host', HOST).set('Cookie', otherCookie).expect(200);
+    expect(other.body.recent.every((r: any) => r.id !== id)).toBe(true);
+    const all = await request(dash).get('/api/runs?limit=3').set('Host', HOST).set('Cookie', cookie).expect(200);
+    expect(all.body.runs.length).toBeLessThanOrEqual(3);
+    await request(dash).get('/api/overview').set('Host', HOST).expect(401);
+  });
+});
