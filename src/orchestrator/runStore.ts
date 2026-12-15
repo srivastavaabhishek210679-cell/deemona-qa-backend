@@ -1,5 +1,23 @@
+import { readFile, stat } from 'node:fs/promises';
 import type { Db } from '../db/index.js';
 import type { ResultSink, ScenarioResult } from './orchestrator.js';
+
+/** Largest file of each kind copied into the database; bigger ones stay only on disk. */
+const KEEP_LIMIT: Record<string, number> = { screenshot: 8 << 20, video: 20 << 20, trace: 12 << 20 };
+const MIME: Record<string, string> = { screenshot: 'image/png', video: 'video/webm', trace: 'application/zip' };
+
+/** Reads a screenshot, video or trace so it survives the server's disk being wiped. */
+async function readEvidence(kind: string, file: string): Promise<{ data: Buffer; mime: string; size: number } | null> {
+  const limit = KEEP_LIMIT[kind];
+  if (!limit) return null;
+  try {
+    const st = await stat(file);
+    if (!st.isFile() || st.size > limit) return null;
+    return { data: await readFile(file), mime: MIME[kind]!, size: st.size };
+  } catch {
+    return null;
+  }
+}
 
 /** What a person or schedule said about a run when starting it. */
 export interface RunMeta {
@@ -10,7 +28,7 @@ export interface RunMeta {
   triggeredBy?: string;
   rerunOf?: string;
   /** What was asked for, so the run can be repeated or exported. */
-  plan?: { ids?: string[]; sections?: string[]; parallel?: number };
+  plan?: { ids?: string[]; sections?: string[]; parallel?: number; video?: boolean };
 }
 
 /** Saves run progress and results for one tenant. */
@@ -59,10 +77,13 @@ export class RunStore {
             [this.tenantId, runId, r.scenarioId, r.status, r.severity ?? null, r.message, r.durationMs, r.steps?.length ? JSON.stringify(r.steps) : null],
           );
           const resultId = rows[0]!.id;
+          const failedStep = (r.steps ?? []).findIndex((s) => s.status === 'fail');
           for (const e of r.evidence) {
+            const file = e.path ? await readEvidence(e.kind, e.path) : null;
             await t.query(
-              `INSERT INTO evidence (tenant_id, result_id, kind, path, detail) VALUES ($1, $2, $3, $4, $5)`,
-              [this.tenantId, resultId, e.kind, e.path ?? null, e.detail ?? ''],
+              `INSERT INTO evidence (tenant_id, result_id, kind, path, detail, data, mime, size, step) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+              [this.tenantId, resultId, e.kind, e.path ?? null, e.detail ?? '', file?.data ?? null, file?.mime ?? null, file?.size ?? null,
+                e.kind === 'screenshot' && failedStep >= 0 ? failedStep + 1 : null],
             );
           }
         });

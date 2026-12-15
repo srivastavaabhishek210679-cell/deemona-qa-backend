@@ -466,6 +466,55 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX runs_tenant_created ON runs (tenant_id, created_at DESC);
     `,
   },
+  {
+    id: '017_run_evidence',
+    sql: `
+      -- Screenshots, videos and traces are kept in the database: a hosted copy's disk is wiped on redeploy.
+      ALTER TABLE evidence DROP CONSTRAINT IF EXISTS evidence_kind_check;
+      ALTER TABLE evidence ADD CONSTRAINT evidence_kind_check CHECK (kind IN ('screenshot','trace','console','network','note','video'));
+      ALTER TABLE evidence ADD COLUMN data bytea;
+      ALTER TABLE evidence ADD COLUMN mime text;
+      ALTER TABLE evidence ADD COLUMN size integer;
+      -- The step that was running when the picture was taken (1-based), if known.
+      ALTER TABLE evidence ADD COLUMN step integer;
+      CREATE INDEX evidence_result ON evidence (result_id);
+
+      -- What the AI said about a failed result. Confirmed facts are worked out from the evidence, not by the AI.
+      CREATE TABLE result_analyses (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        result_id uuid NOT NULL REFERENCES run_results(id) ON DELETE CASCADE,
+        model text NOT NULL DEFAULT '',
+        body jsonb NOT NULL,
+        input_tokens integer NOT NULL DEFAULT 0,
+        output_tokens integer NOT NULL DEFAULT 0,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX result_analyses_result ON result_analyses (result_id, created_at DESC);
+
+      -- Defects raised from run results. Kept here until an issue tracker is connected.
+      CREATE TABLE defects (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        run_id uuid REFERENCES runs(id) ON DELETE SET NULL,
+        result_id uuid REFERENCES run_results(id) ON DELETE SET NULL,
+        scenario_external_id text NOT NULL DEFAULT '',
+        number integer NOT NULL,
+        title text NOT NULL,
+        description text NOT NULL DEFAULT '',
+        severity text NOT NULL DEFAULT 'S3' CHECK (severity IN ('S1','S2','S3','S4')),
+        status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','fixed','closed','wont_fix')),
+        source text NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','ai')),
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, number)
+      );
+      CREATE INDEX defects_run ON defects (tenant_id, run_id);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

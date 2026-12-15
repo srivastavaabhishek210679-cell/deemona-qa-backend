@@ -19,7 +19,7 @@ import { isPrivateTarget } from './targets.js';
 import type { RunOutcome } from '../run/pipeline.js';
 import { selectScenarios } from '../run/pipeline.js';
 import { Alerter, AlertStore } from '../run/alerts.js';
-import { countPages, planCompile, runCompileJob, runExploreJob, runRecordJob, runRepairJob, PendingRecordings, type Engine } from '../run/jobs.js';
+import { countPages, priceFor, planCompile, runCompileJob, runExploreJob, runRecordJob, runRepairJob, PendingRecordings, type Engine } from '../run/jobs.js';
 import { RepairStore } from '../compiler/repair.js';
 import { DbVisualStore, VISUAL_NAME } from '../runner/visual.js';
 import { validateTestCode } from '../compiler/validate.js';
@@ -32,6 +32,7 @@ import { generateCases, estimateGenerate, idCode, type GenCase } from '../compil
 import { documentText } from '../docs/text.js';
 import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, scenariosFromText, type Mapping, type ReadFile } from '../docs/wizard.js';
 import ExcelJS from 'exceljs';
+import { analyseFailure, confirmedFacts, errorType, type AnalysisInput, type StepRow } from '../compiler/failureAnalysis.js';
 import { LiveRecorder, RecorderError, availableBrowsers, type LiveSession } from '../recorder/live.js';
 import { codeFor, stepRowsFor } from '../recorder/steps.js';
 import { aiInsights, basicInsights } from '../recorder/insights.js';
@@ -1144,6 +1145,7 @@ export function createDashboard(deps: DashboardDeps) {
     suite: z.string().trim().max(80).optional(),
     confirmProduction: z.string().max(200).optional(),
     parallel: z.number().int().min(1).max(8).optional(),
+    video: z.boolean().optional(),
   };
   /** Production runs need a senior role and the application's name typed back. */
   const productionCheck = (res: Response, a: { name: string; environment: string }, typed?: string) => {
@@ -1166,7 +1168,7 @@ export function createDashboard(deps: DashboardDeps) {
     throw new ConflictError('Unknown test suite.');
   };
   const launch = async (res: Response, a: Awaited<ReturnType<TenantRegistry['getApplication']>>, o: {
-    ids?: string[]; sections?: string[]; suite?: string; name?: string; parallel?: number; headless?: boolean; rerunOf?: string; confirmProduction?: string;
+    ids?: string[]; sections?: string[]; suite?: string; name?: string; parallel?: number; headless?: boolean; rerunOf?: string; confirmProduction?: string; video?: boolean;
   }) => {
     const { tenantId, scenarioStore } = stores(res);
     if (a.status !== 'active') throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
@@ -1184,7 +1186,7 @@ export function createDashboard(deps: DashboardDeps) {
     try {
       const run = manager.enqueue({
         tenantId, applicationId: a.id, applicationName: a.name, total: selected.length, ids, sections: o.sections, headless: o.headless ?? false, workers,
-        meta: { name: o.name || `${a.name} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf, plan: { ids, sections: o.sections, parallel: workers } },
+        meta: { name: o.name || `${a.name} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf, plan: { ids, sections: o.sections, parallel: workers, ...(o.video ? { video: true } : {}) } },
       });
       return { started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers, application: a.name };
     } catch (e) {
@@ -1397,7 +1399,7 @@ export function createDashboard(deps: DashboardDeps) {
     const a = await registry.getApplication(r.application_id);
     const plan = r.plan ?? {};
     // The same cases as before (not the suite as it is today), under the same suite name.
-    res.status(202).json(await launch(res, a, { ids: plan.ids, sections: plan.sections, suite: r.suite || (plan.ids ? 'custom' : 'all'), name: r.name || undefined, parallel: plan.parallel, confirmProduction: b.confirmProduction }));
+    res.status(202).json(await launch(res, a, { ids: plan.ids, sections: plan.sections, suite: r.suite || (plan.ids ? 'custom' : 'all'), name: r.name || undefined, parallel: plan.parallel, video: plan.video, confirmProduction: b.confirmProduction }));
   });
 
   // A run's configuration as a file, and starting a run from such a file.
@@ -1965,9 +1967,246 @@ export function createDashboard(deps: DashboardDeps) {
     });
   });
 
+
+  // ---- Run Results & Execution Details ----
+  const runHead = async (tenantId: string, runId: string) => {
+    const r = (await db.query(
+      `SELECT r.*, a.name AS app_name, a.base_url, COALESCE(NULLIF(r.environment, ''), a.environment) AS env,
+              (SELECT count(*) FROM runs r2 WHERE r2.tenant_id = r.tenant_id AND (r2.created_at, r2.id) <= (r.created_at, r.id))::int AS seq,
+              (SELECT count(*) FROM runs r3 WHERE r3.tenant_id = r.tenant_id AND r3.rerun_of = r.id)::int AS reruns,
+              src.seq AS rerun_seq
+         FROM runs r JOIN applications a ON a.id = r.application_id
+         LEFT JOIN LATERAL (SELECT count(*)::int AS seq FROM runs r4, runs o WHERE o.id = r.rerun_of AND r4.tenant_id = r.tenant_id AND (r4.created_at, r4.id) <= (o.created_at, o.id)) src ON r.rerun_of IS NOT NULL
+        WHERE r.tenant_id = $1 AND r.id = $2`, [tenantId, runId])).rows[0] as any;
+    if (!r) throw new NotFoundError('Run not found.');
+    return r;
+  };
+  const code4 = (n: number) => 'RUN-' + String(n).padStart(4, '0');
+
+  app.get('/api/test-runs/:id/detail', need(), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    const runId = uuid.parse(req.params.id);
+    const r = await runHead(tenantId, runId);
+    const results = (await db.query(
+      `SELECT rr.id, rr.scenario_external_id AS case_id, rr.status, rr.severity, rr.message, rr.duration_ms, rr.steps, rr.created_at,
+              (SELECT count(*) FROM evidence e WHERE e.result_id = rr.id AND e.kind = 'screenshot' AND e.data IS NOT NULL)::int AS shots,
+              (SELECT count(*) FROM evidence e WHERE e.result_id = rr.id AND e.kind = 'video' AND e.data IS NOT NULL)::int AS videos,
+              (SELECT count(*) FROM defects d WHERE d.result_id = rr.id)::int AS defects,
+              EXISTS (SELECT 1 FROM result_analyses x WHERE x.result_id = rr.id) AS analysed
+         FROM run_results rr WHERE rr.tenant_id = $1 AND rr.run_id = $2 ORDER BY rr.created_at, rr.scenario_external_id`, [tenantId, runId])).rows as any[];
+    const cases = new Map((await scenarioStore.list(r.application_id)).map((c) => [c.id, c]));
+    const counts = { pass: 0, fail: 0, blocked: 0, needs_review: 0, not_run: 0 } as Record<string, number>;
+    for (const x of results) counts[x.status] = (counts[x.status] ?? 0) + 1;
+    res.json({
+      run: {
+        id: r.id, code: code4(r.seq), name: r.name || `${r.app_name} – ${suiteLabel(r.suite || 'all')}`, appId: r.application_id, appName: r.app_name, baseUrl: r.base_url,
+        status: r.status, suite: r.suite || 'all', suiteLabel: suiteLabel(r.rerun_of ? 'rerun' : r.suite || 'all'), environment: r.env, trigger: r.trigger, triggeredBy: r.triggered_by,
+        startedAt: r.started_at, finishedAt: r.finished_at, createdAt: r.created_at,
+        seconds: r.started_at ? Math.round(((r.finished_at ? new Date(r.finished_at).getTime() : Date.now()) - new Date(r.started_at).getTime()) / 1000) : null,
+        rerunOf: r.rerun_of ? { id: r.rerun_of, code: code4(r.rerun_seq) } : null, reruns: r.reruns, plan: r.plan ?? {},
+      },
+      counts, total: results.length,
+      evidence: {
+        screenshots: results.reduce((n, x) => n + x.shots, 0), videos: results.reduce((n, x) => n + x.videos, 0),
+        defects: Number((await db.query(`SELECT count(*)::int AS n FROM defects WHERE tenant_id = $1 AND run_id = $2`, [tenantId, runId])).rows[0]?.n ?? 0),
+      },
+      results: results.map((x) => {
+        const steps = (x.steps ?? []) as { status: string }[];
+        const c = cases.get(x.case_id);
+        return {
+          id: x.id, caseId: x.case_id, title: c?.title ?? x.case_id, module: c?.section ?? '', status: x.status, severity: x.severity, ms: x.duration_ms,
+          message: String(x.message ?? '').slice(0, 300), failedStep: steps.findIndex((s) => s.status === 'fail') + 1 || null,
+          shots: x.shots, videos: x.videos, defects: x.defects, analysed: x.analysed, deleted: !c,
+        };
+      }),
+      ai: Boolean(deps.engine?.aiConfigured), model: deps.engine?.model ?? null,
+    });
+  });
+
+  const resultRow = async (res: Response, rid: string) => {
+    const { tenantId } = stores(res);
+    const x = (await db.query(
+      `SELECT rr.*, r.application_id, r.id AS run_id FROM run_results rr JOIN runs r ON r.id = rr.run_id WHERE rr.tenant_id = $1 AND rr.id = $2`, [tenantId, rid])).rows[0] as any;
+    if (!x) throw new NotFoundError('Result not found.');
+    return x;
+  };
+  const evidenceText = (ev: any[], kind: string) => ev.filter((e) => e.kind === kind).map((e) => e.detail).join('\n');
+  const analysisInput = async (res: Response, x: any, ev: any[]) => {
+    const { scenarioStore, compiledStore } = stores(res);
+    const c = await scenarioStore.get(x.application_id, x.scenario_external_id).catch(() => null);
+    const t = (await compiledStore.currentFor(x.application_id)).get(x.scenario_external_id);
+    return {
+      caseId: x.scenario_external_id, title: c?.title ?? x.scenario_external_id, status: x.status, message: x.message ?? '',
+      steps: (x.steps ?? []) as StepRow[], expected: (c?.stepRows ?? []).map((s: any) => ({ action: s.action, expected: s.expected })),
+      expectedResult: c?.expected ?? '', console: evidenceText(ev, 'console'), network: evidenceText(ev, 'network'),
+      notes: ev.filter((e) => e.kind === 'note').map((e) => e.detail), code: t?.code ?? '',
+    } satisfies AnalysisInput;
+  };
+
+  app.get('/api/run-results/:rid', need(), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    const ev = (await db.query(`SELECT id, kind, detail, mime, size, step, (data IS NOT NULL) AS stored, path, created_at FROM evidence WHERE tenant_id = $1 AND result_id = $2 ORDER BY created_at`, [tenantId, x.id])).rows as any[];
+    const c = await scenarioStore.get(x.application_id, x.scenario_external_id).catch(() => null);
+    const input = await analysisInput(res, x, ev);
+    const an = (await db.query(`SELECT id, model, body, input_tokens, output_tokens, created_by, created_at FROM result_analyses WHERE tenant_id = $1 AND result_id = $2 ORDER BY created_at DESC LIMIT 1`, [tenantId, x.id])).rows[0] as any;
+    const defects = (await db.query(`SELECT id, number, title, severity, status, source, created_by, created_at FROM defects WHERE tenant_id = $1 AND result_id = $2 ORDER BY number`, [tenantId, x.id])).rows;
+    const attachments = (await db.query(`SELECT id, name, mime, size, created_at FROM case_attachments WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3 ORDER BY created_at`, [tenantId, x.application_id, x.scenario_external_id])).rows;
+    // Written steps, matched with what the test reported for each.
+    const rows = c?.stepRows?.length ? c.stepRows : [];
+    const ran = (x.steps ?? []) as StepRow[];
+    const n = Math.max(rows.length, ran.length);
+    const failedAt = ran.findIndex((s) => s.status === 'fail');
+    const steps = Array.from({ length: n }, (_, i) => {
+      const w = rows[i]; const s = ran[i];
+      const status = s ? s.status : failedAt >= 0 || x.status !== 'pass' ? 'not_run' : 'pass';
+      return {
+        n: i + 1, description: w?.action || (s ? s.title.replace(/^\d+\.\s*/, '') : ''), data: w?.data ?? '', expected: w?.expected ?? '',
+        actual: status === 'pass' ? (w?.expected ? 'As expected' : 'Done') : status === 'fail' ? (s?.error ?? x.message ?? 'Failed').split('\n')[0]!.slice(0, 300) : '(not executed)',
+        status, ms: s?.ms ?? null, error: s?.error ?? null, reported: s?.title ?? null,
+      };
+    });
+    const facts = confirmedFacts(input);
+    res.json({
+      id: x.id, runId: x.run_id, appId: x.application_id, caseId: x.scenario_external_id, title: c?.title ?? x.scenario_external_id, module: c?.section ?? '',
+      priority: c?.priority ?? null, testType: c?.testType ?? null, tags: c?.tags ?? [], expectedResult: c?.expected ?? '',
+      status: x.status, severity: x.severity, message: x.message, ms: x.duration_ms, at: x.created_at, steps, stepsReported: ran.length > 0,
+      errorType: x.status === 'pass' ? null : errorType(x.message ?? ''), facts,
+      evidence: ev.map((e) => ({ id: e.id, kind: e.kind, step: e.step, mime: e.mime, size: e.size, stored: e.stored, detail: e.kind === 'note' && String(e.detail).startsWith('aria:') ? '' : e.detail, aria: e.kind === 'note' && String(e.detail).startsWith('aria:'), onDisk: !e.stored && Boolean(e.path) })),
+      attachments, defects,
+      analysis: an ? { ...an.body, model: an.model, tokens: { input: an.input_tokens, output: an.output_tokens }, by: an.created_by, at: an.created_at } : null,
+    });
+  });
+
+  // A screenshot, video or trace. Pictures and videos show in the page; a trace downloads.
+  app.get('/api/run-results/:rid/evidence/:eid', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    const e = (await db.query(`SELECT kind, data, mime FROM evidence WHERE tenant_id = $1 AND result_id = $2 AND id = $3`, [tenantId, x.id, uuid.parse(req.params.eid)])).rows[0] as any;
+    if (!e || !e.data) throw new NotFoundError('This file is not stored.');
+    const mime = e.kind === 'screenshot' ? 'image/png' : e.kind === 'video' ? 'video/webm' : 'application/zip';
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (e.kind === 'trace') res.setHeader('Content-Disposition', `attachment; filename="trace-${x.scenario_external_id}.zip"`);
+    res.type(mime).send(Buffer.from(e.data));
+  });
+
+  app.post('/api/run-results/:rid/analysis', need(CAN_RUN), async (req, res) => {
+    const e = needEngine();
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
+    const { tenantId } = stores(res);
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    if (x.status === 'pass') throw new ConflictError('This case passed; there is nothing to analyse.');
+    const ev = (await db.query(`SELECT kind, detail FROM evidence WHERE tenant_id = $1 AND result_id = $2`, [tenantId, x.id])).rows as any[];
+    const input = await analysisInput(res, x, ev);
+    let out;
+    try { out = await analyseFailure(e.makeLlm(), input, confirmedFacts(input)); }
+    catch (err) { throw new ConflictError(err instanceof Error ? err.message.split('\n')[0]! : String(err)); }
+    await db.query(`INSERT INTO result_analyses (tenant_id, result_id, model, body, input_tokens, output_tokens, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [tenantId, x.id, e.model, JSON.stringify(out.analysis), out.inputTokens, out.outputTokens, me(res).email]);
+    res.json({ ...out.analysis, model: e.model, tokens: { input: out.inputTokens, output: out.outputTokens }, by: me(res).email, at: new Date().toISOString(), cost: (() => { const p = priceFor(e.model); return p ? (out.inputTokens * p.input + out.outputTokens * p.output) / 1e6 : null; })() });
+  });
+
+  // ---- defects ----
+  const defectBody = z.object({ title: z.string().trim().min(3).max(140), description: z.string().max(5000).default(''), severity: z.enum(['S1', 'S2', 'S3', 'S4']).default('S3'), source: z.enum(['manual', 'ai']).default('manual') });
+  app.post('/api/run-results/:rid/defects', need(CAN_RUN), async (req, res) => {
+    const { tenantId } = stores(res);
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    const b = defectBody.parse(req.body ?? {});
+    const d = await db.tx(async (t) => {
+      await t.query(`SELECT pg_advisory_xact_lock(hashtext('defects:' || $1))`, [tenantId]);
+      const n = Number((await t.query(`SELECT COALESCE(max(number), 0) + 1 AS n FROM defects WHERE tenant_id = $1`, [tenantId])).rows[0]?.n ?? 1);
+      return (await t.query(`INSERT INTO defects (tenant_id, application_id, run_id, result_id, scenario_external_id, number, title, description, severity, source, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, number, title, severity, status, source, created_by, created_at`,
+        [tenantId, x.application_id, x.run_id, x.id, x.scenario_external_id, n, b.title, b.description, b.severity, b.source, me(res).email])).rows[0];
+    });
+    res.status(201).json({ defect: d });
+  });
+  app.get('/api/test-runs/:id/defects', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    await runHead(tenantId, uuid.parse(req.params.id));
+    res.json({ defects: (await db.query(`SELECT id, number, scenario_external_id AS case_id, result_id, title, description, severity, status, source, created_by, created_at FROM defects WHERE tenant_id = $1 AND run_id = $2 ORDER BY number DESC`, [tenantId, req.params.id])).rows });
+  });
+  app.patch('/api/defects/:id', need(CAN_RUN), async (req, res) => {
+    const { tenantId } = stores(res);
+    const b = z.object({ status: z.enum(['open', 'in_progress', 'fixed', 'closed', 'wont_fix']).optional(), severity: z.enum(['S1', 'S2', 'S3', 'S4']).optional(), title: z.string().trim().min(3).max(140).optional() }).parse(req.body ?? {});
+    const r = await db.query(`UPDATE defects SET status = COALESCE($3, status), severity = COALESCE($4, severity), title = COALESCE($5, title), updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING id`, [tenantId, uuid.parse(req.params.id), b.status ?? null, b.severity ?? null, b.title ?? null]);
+    if (!r.rows.length) throw new NotFoundError('Defect not found.');
+    res.json({ ok: true });
+  });
+
+  // ---- logs, evidence lists and exports for a whole run ----
+  app.get('/api/test-runs/:id/logs', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const r = await runHead(tenantId, uuid.parse(req.params.id));
+    const rows = (await db.query(
+      `SELECT rr.id, rr.scenario_external_id AS case_id, rr.status, rr.message, rr.duration_ms, rr.steps, rr.created_at,
+              COALESCE(json_agg(json_build_object('kind', e.kind, 'detail', e.detail) ORDER BY e.created_at) FILTER (WHERE e.kind IN ('console','network','note')), '[]') AS ev
+         FROM run_results rr LEFT JOIN evidence e ON e.result_id = rr.id
+        WHERE rr.tenant_id = $1 AND rr.run_id = $2 GROUP BY rr.id ORDER BY rr.created_at`, [tenantId, r.id])).rows as any[];
+    const lines: { at: string; level: 'info' | 'warn' | 'error'; caseId: string; resultId: string; text: string }[] = [];
+    if (r.started_at) lines.push({ at: new Date(r.started_at).toISOString(), level: 'info', caseId: '', resultId: '', text: `Run started (${r.trigger}${r.triggered_by ? `, by ${r.triggered_by}` : ''}).` });
+    for (const x of rows) {
+      const end = new Date(x.created_at).getTime();
+      let t = end - (x.duration_ms ?? 0);
+      for (const s of (x.steps ?? []) as StepRow[]) {
+        lines.push({ at: new Date(t).toISOString(), level: s.status === 'fail' ? 'error' : 'info', caseId: x.case_id, resultId: x.id, text: `${s.status === 'pass' ? 'PASS' : s.status === 'fail' ? 'FAIL' : 'SKIP'} ${s.title} (${s.ms} ms)${s.error ? ` — ${s.error.split('\n')[0]}` : ''}` });
+        t += s.ms;
+      }
+      lines.push({ at: new Date(end).toISOString(), level: x.status === 'pass' ? 'info' : x.status === 'fail' ? 'error' : 'warn', caseId: x.case_id, resultId: x.id, text: `${x.status.toUpperCase().replace('_', ' ')} in ${(x.duration_ms / 1000).toFixed(1)}s${x.message ? ` — ${String(x.message).split('\n')[0]!.slice(0, 300)}` : ''}` });
+      for (const e of x.ev as { kind: string; detail: string }[]) {
+        if (e.kind === 'note' && e.detail.startsWith('aria:')) continue;
+        for (const l of e.detail.split('\n').filter(Boolean).slice(0, 30)) lines.push({ at: new Date(end).toISOString(), level: e.kind === 'note' ? 'warn' : 'error', caseId: x.case_id, resultId: x.id, text: `${e.kind === 'console' ? 'Browser console' : e.kind === 'network' ? 'Network' : 'Note'}: ${l.slice(0, 400)}` });
+      }
+    }
+    if (r.finished_at) lines.push({ at: new Date(r.finished_at).toISOString(), level: 'info', caseId: '', resultId: '', text: `Run ${r.status}.` });
+    if (req.query.format === 'text') {
+      res.setHeader('Content-Disposition', `attachment; filename="${code4(r.seq)}-log.txt"`);
+      res.type('text/plain').send(lines.map((l) => `${l.at} ${l.level.toUpperCase().padEnd(5)} ${l.caseId ? `[${l.caseId}] ` : ''}${l.text}`).join('\n') + '\n');
+      return;
+    }
+    res.json({ lines: lines.slice(0, 5000) });
+  });
+  app.get('/api/test-runs/:id/media', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const r = await runHead(tenantId, uuid.parse(req.params.id));
+    const kind = z.enum(['screenshot', 'video', 'trace']).parse(req.query.kind ?? 'screenshot');
+    res.json({ items: (await db.query(
+      `SELECT e.id, e.result_id, e.step, e.size, e.created_at, rr.scenario_external_id AS case_id, rr.status FROM evidence e JOIN run_results rr ON rr.id = e.result_id
+        WHERE e.tenant_id = $1 AND rr.run_id = $2 AND e.kind = $3 AND e.data IS NOT NULL ORDER BY e.created_at LIMIT 500`, [tenantId, r.id, kind])).rows });
+  });
+  app.get('/api/test-runs/:id/export.xlsx', need(), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    const r = await runHead(tenantId, uuid.parse(req.params.id));
+    const cases = new Map((await scenarioStore.list(r.application_id)).map((c) => [c.id, c]));
+    const rows = (await db.query(`SELECT scenario_external_id AS id, status, severity, message, duration_ms, steps FROM run_results WHERE tenant_id = $1 AND run_id = $2 ORDER BY created_at`, [tenantId, r.id])).rows as any[];
+    const wb = new ExcelJS.Workbook();
+    const sum = wb.addWorksheet('Summary');
+    const n = (s: string) => rows.filter((x) => x.status === s).length;
+    sum.addRows([['Run', code4(r.seq)], ['Name', r.name || r.app_name], ['Application', r.app_name], ['Environment', r.env], ['Suite', suiteLabel(r.suite || 'all')],
+      ['Started', r.started_at ? new Date(r.started_at).toISOString() : ''], ['Finished', r.finished_at ? new Date(r.finished_at).toISOString() : ''], ['Triggered by', r.triggered_by || r.trigger],
+      [], ['Total', rows.length], ['Passed', n('pass')], ['Failed', n('fail')], ['Blocked', n('blocked') + n('needs_review')], ['Skipped', n('not_run')],
+      ['Pass rate', rows.length ? `${Math.round((n('pass') / rows.length) * 1000) / 10}%` : '—']]);
+    sum.getColumn(1).font = { bold: true }; sum.getColumn(1).width = 16; sum.getColumn(2).width = 50;
+    const ws = wb.addWorksheet('Results');
+    ws.columns = [{ header: 'Test Case ID', key: 'id', width: 16 }, { header: 'Title', key: 'title', width: 50 }, { header: 'Module', key: 'mod', width: 18 }, { header: 'Status', key: 'status', width: 12 },
+      { header: 'Severity', key: 'sev', width: 9 }, { header: 'Duration (s)', key: 'dur', width: 12 }, { header: 'Failed step', key: 'step', width: 40 }, { header: 'Message', key: 'msg', width: 80 }];
+    ws.getRow(1).font = { bold: true };
+    for (const x of rows) {
+      const f = ((x.steps ?? []) as StepRow[]).find((s) => s.status === 'fail');
+      const c = cases.get(x.id);
+      ws.addRow({ id: x.id, title: c?.title ?? '', mod: c?.section ?? '', status: { pass: 'Passed', fail: 'Failed', blocked: 'Blocked', needs_review: 'Needs review', not_run: 'Skipped' }[x.status as string] ?? x.status, sev: x.severity ?? '', dur: Math.round(x.duration_ms / 100) / 10, step: f?.title ?? '', msg: String(x.message ?? '').slice(0, 3000) });
+    }
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    res.setHeader('Content-Disposition', `attachment; filename="${code4(r.seq)}-results.xlsx"`);
+    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(Buffer.from(await wb.xlsx.writeBuffer()));
+  });
+
   // The full report for one run, the same page "qa run" writes to disk.
   app.get('/report/:runId', need(), async (req, res) => {
     const runId = uuid.parse(req.params.runId);
+    if (req.query.download) res.setHeader('Content-Disposition', `attachment; filename="run-report-${runId.slice(0, 8)}.html"`);
     res.type('html').send(await renderHtml(await loadReport(db, me(res).tenantId, runId)));
   });
 

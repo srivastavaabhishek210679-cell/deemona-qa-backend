@@ -122,6 +122,7 @@ export async function runApplication(req: RunRequest): Promise<RunOutcome> {
       chromePath: req.chromePath,
       noSandbox: req.noSandbox,
       headless: req.headless,
+      video: Boolean(req.meta?.plan?.video),
       // Close-match locators for actions; every use is reported on the result. QA_HEAL=0 switches it off.
       heal: req.heal ?? process.env.QA_HEAL !== '0',
       visual: new DbVisualStore(req.db, req.tenantId, app.id),

@@ -1,5 +1,5 @@
 import { HIDE_WEBDRIVER_JS, launchBrowser, ordinaryContextOptions } from './stealth.js';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   chromium,
@@ -75,6 +75,8 @@ export interface PlaywrightExecutorOptions {
   captureAriaOnFail?: boolean;
   /** Keep a trace and screenshot for passing cases too (larger, slower). */
   evidenceOnPass?: boolean;
+  /** Record a video of each case and keep it when the case does not pass. */
+  video?: boolean;
   /** Let actions fall back to a close locator when theirs finds nothing. Every use is reported on the result. */
   heal?: boolean;
   /** Where reference screenshots for visual checks live. Without it, visual() asks for a person to look. */
@@ -198,14 +200,27 @@ export class PlaywrightExecutor implements Executor {
     await mkdir(dir, { recursive: true });
 
     // A fresh context per scenario keeps cookies and storage from leaking between cases.
-    const context = await browser.newContext({
+    const makeContext = async (video: boolean) => browser.newContext({
       ...(await ordinaryContextOptions(browser)),
       viewport: this.opts.viewport ?? { width: 1280, height: 800 },
       baseURL: this.opts.baseUrl,
+      ...(video ? { recordVideo: { dir, size: this.opts.viewport ?? { width: 1280, height: 800 } } } : {}),
     });
+    let context = await makeContext(Boolean(this.opts.video));
+    let page: Page;
+    let videoNote = '';
+    try {
+      page = await context.newPage();
+    } catch (e) {
+      // Recording needs Playwright's ffmpeg. Without it, run the case anyway, just without a video.
+      if (!this.opts.video || !/ffmpeg/i.test(String(e))) throw e;
+      await context.close().catch(() => undefined);
+      context = await makeContext(false);
+      page = await context.newPage();
+      videoNote = 'No video: this server cannot record video (Playwright\'s ffmpeg is not installed).';
+    }
     await context.addInitScript(HIDE_WEBDRIVER_JS);
     await context.tracing.start({ screenshots: true, snapshots: true });
-    const page = await context.newPage();
     const heals: Heal[] = [];
     if (this.opts.heal) installHealing(page, (h) => heals.push(h));
 
@@ -330,6 +345,13 @@ export class PlaywrightExecutor implements Executor {
       }
     } finally {
       await context.close();
+    }
+    // The video is complete once the context is closed.
+    const video = this.opts.video && !videoNote ? await page.video()?.path().catch(() => null) : null;
+    if (videoNote && keep) evidence.push({ kind: 'note', detail: videoNote });
+    if (video) {
+      if (keep) { if (await stat(video).then((st) => st.size > 0, () => false)) evidence.push({ kind: 'video', path: video }); }
+      else await rm(video, { force: true }).catch(() => undefined);
     }
 
     for (const c of apiContexts) await c.dispose().catch(() => undefined);

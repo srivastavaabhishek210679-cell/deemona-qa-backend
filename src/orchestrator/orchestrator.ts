@@ -22,7 +22,7 @@ export interface ScenarioSpec {
 }
 
 export interface EvidenceItem {
-  kind: 'screenshot' | 'trace' | 'console' | 'network' | 'note';
+  kind: 'screenshot' | 'trace' | 'console' | 'network' | 'note' | 'video';
   path?: string;
   detail?: string;
 }

@@ -271,3 +271,30 @@ maybe('step reporting', () => {
     expect(ok.steps).toEqual([expect.objectContaining({ title: '1. Open', status: 'pass' })]);
   });
 });
+
+maybe('videos of failing cases', () => {
+  it('keeps the video of a failing case and drops the one of a passing case', async () => {
+    const v = new PlaywrightExecutor({
+      baseUrl, evidenceDir, chromePath, noSandbox, loadLogins: logins, video: true,
+      resolveTest: async (s) => {
+        const fn = buildTestFunction(s.id === 'V-FAIL' ? "await page.goto('/');\nexpect(1).toBe(2);" : "await page.goto('/');");
+        return (ctx) => fn(ctx as unknown as Record<string, unknown>);
+      },
+    });
+    try {
+      const bad = await v.execute(spec('V-FAIL'), sig);
+      expect(bad.status).toBe('fail');
+      const vid = (bad.evidence ?? []).find((e) => e.kind === 'video');
+      // Recording needs the ffmpeg build that matches Playwright (the Docker image has it). Without it there is no file and no evidence.
+      if (vid) {
+        expect(vid.path).toMatch(/\.webm$/);
+        expect(existsSync(vid.path!)).toBe(true);
+      } else console.warn('No video recorded: this machine has no matching Playwright ffmpeg.');
+      const good = await v.execute(spec('V-PASS'), sig);
+      expect(good.status).toBe('pass');
+      expect((good.evidence ?? []).some((e) => e.kind === 'video')).toBe(false);
+    } finally {
+      await v.stop();
+    }
+  }, 60_000);
+});
