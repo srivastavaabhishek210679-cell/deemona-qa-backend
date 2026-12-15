@@ -34,6 +34,11 @@ import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, 
 import ExcelJS from 'exceljs';
 import { analyseFailure, confirmedFacts, errorType, type AiAnalysis, type AnalysisInput, type StepRow } from '../compiler/failureAnalysis.js';
 import { AREAS, AREA_LABEL, areaOf, confidencePct, signature, similarity } from '../analysis/groups.js';
+import { buildReport, observations, type ReportFilters } from '../reports/analytics.js';
+import { reportAdvice } from '../reports/ai.js';
+import { customDef, customRows, REPORT_TITLE, REPORT_TYPES, reportWorkbook } from '../reports/export.js';
+import { allowedRecipients, nextSend, savedReportInput, sendSavedReport, type SavedReportInput } from '../reports/scheduled.js';
+import type { Mailer } from '../auth/mailer.js';
 import { LiveRecorder, RecorderError, availableBrowsers, type LiveSession } from '../recorder/live.js';
 import { codeFor, stepRowsFor } from '../recorder/steps.js';
 import { aiInsights, basicInsights } from '../recorder/insights.js';
@@ -67,6 +72,10 @@ export interface DashboardDeps {
   rateLimitScale?: number;
   /** Runs the Test Recorder's browser on this server. Without it the recorder page says it is not available. */
   liveRecorder?: LiveRecorder;
+  /** Sends scheduled and "send now" reports. */
+  reportMailer?: Mailer;
+  /** The dashboard's address, for links in emails. */
+  publicUrl?: string;
 }
 
 const uuid = z.string().uuid();
@@ -2312,6 +2321,123 @@ export function createDashboard(deps: DashboardDeps) {
       recurring: [...groups].map(([id, g]) => ({ id, label: g.label, area: g.area, occurrences: g.n, runs: g.runs.size, cases: g.cases.size, lastSeen: g.last.toISOString(), lastRun: g.lastRun }))
         .sort((a, b) => b.runs - a.runs || b.occurrences - a.occurrences).slice(0, 15),
     });
+  });
+
+
+  // ---- Reports & Analytics ----
+  const reportQuery = z.object({
+    app: uuid.optional().or(z.literal('')), suite: z.string().max(80).optional().default(''), env: z.string().max(20).optional().default(''),
+    person: z.string().max(200).optional().default(''), release: z.string().max(80).optional().default(''),
+    days: z.coerce.number().int().min(1).max(365).optional(), from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    offset: z.coerce.number().int().min(-840).max(840).default(0),
+  });
+  const reportFilters = async (res: Response, raw: unknown): Promise<ReportFilters & { days: number }> => {
+    const q = reportQuery.parse(raw);
+    if (q.app) await stores(res).registry.getApplication(q.app);
+    let from: Date, to: Date;
+    if (q.from && q.to) {
+      // Whole days in the person's time zone.
+      from = new Date(Date.parse(q.from + 'T00:00:00Z') - q.offset * 60_000);
+      to = new Date(Date.parse(q.to + 'T00:00:00Z') + 86_400_000 - q.offset * 60_000);
+      if (!(to > from) || to.getTime() - from.getTime() > 366 * 86_400_000) throw new ConflictError('Choose a period of at most one year, ending after it starts.');
+    } else { to = new Date(); from = new Date(to.getTime() - (q.days ?? 30) * 86_400_000); }
+    return { app: q.app || null, suite: q.suite || null, environment: q.env || null, person: q.person || null, release: q.release || null, from, to, offset: q.offset, days: Math.round((to.getTime() - from.getTime()) / 86_400_000) };
+  };
+  const scopeLabel = async (res: Response, f: ReportFilters) => {
+    const parts = [f.app ? (await stores(res).registry.getApplication(f.app)).name : 'All applications'];
+    if (f.environment) parts.push(f.environment);
+    if (f.suite) parts.push(suiteLabel(f.suite));
+    if (f.person) parts.push(`started by ${f.person}`);
+    if (f.release) parts.push(`runs named "${f.release}"`);
+    return parts.join(' · ');
+  };
+
+  app.get('/api/reports', need(), async (req, res) => {
+    const { tenantId } = stores(res);
+    const f = await reportFilters(res, req.query);
+    const report = await buildReport(db, tenantId, f);
+    const people = ((await db.query(`SELECT DISTINCT triggered_by AS p FROM runs WHERE tenant_id = $1 AND triggered_by LIKE '%@%' ORDER BY 1 LIMIT 100`, [tenantId])).rows as any[]).map((r) => r.p as string);
+    const suites = ((await db.query(`SELECT DISTINCT suite FROM runs WHERE tenant_id = $1 AND suite <> '' ORDER BY 1 LIMIT 100`, [tenantId])).rows as any[]).map((r) => ({ value: r.suite as string, label: suiteLabel(r.suite) }));
+    res.json({ report, observations: observations(report), people, suites, scope: await scopeLabel(res, f), ai: Boolean(deps.engine?.aiConfigured), model: deps.engine?.model ?? null });
+  });
+
+  app.post('/api/reports/ai', need(), async (req, res) => {
+    const e = needEngine();
+    if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
+    const f = await reportFilters(res, req.body ?? {});
+    const report = await buildReport(db, me(res).tenantId, f);
+    if (!report.kpi.runs && !report.coverage.total) throw new ConflictError('There is nothing in this period to analyse.');
+    try {
+      const out = await reportAdvice(e.makeLlm(), report);
+      const p = priceFor(e.model);
+      res.json({ ...out.advice, model: e.model, tokens: { input: out.inputTokens, output: out.outputTokens }, cost: p ? (out.inputTokens * p.input + out.outputTokens * p.output) / 1e6 : null });
+    } catch (err) { throw new ConflictError(err instanceof Error ? err.message.split('\n')[0]! : String(err)); }
+  });
+
+  app.get('/api/reports/export.xlsx', need(), async (req, res) => {
+    const type = z.enum(REPORT_TYPES).parse(req.query.type ?? 'full');
+    const f = await reportFilters(res, req.query);
+    const custom = type === 'custom' ? customDef.parse(JSON.parse(String(req.query.def ?? '{}'))) : undefined;
+    const report = await buildReport(db, me(res).tenantId, f);
+    const file = await reportWorkbook(report, type, { scope: await scopeLabel(res, f), custom });
+    res.setHeader('Content-Disposition', `attachment; filename="${(custom?.name || REPORT_TITLE[type]).replace(/[^\w -]+/g, '').trim().replace(/\s+/g, '-')}-${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(file);
+  });
+
+  app.post('/api/reports/custom', need(), async (req, res) => {
+    const b = z.object({ def: customDef, filters: z.record(z.string(), z.unknown()).default({}) }).parse(req.body ?? {});
+    const f = await reportFilters(res, b.filters);
+    res.json(customRows(await buildReport(db, me(res).tenantId, f), b.def));
+  });
+
+  // Saved and scheduled reports. Anyone can read them; QA leads and above create and schedule them.
+  const publicSaved = (r: any) => ({ id: r.id, name: r.name, reportType: r.report_type, filters: r.def?.filters ?? {}, custom: r.def?.custom ?? null,
+    schedule: { enabled: r.schedule_enabled, timeOfDay: r.time_of_day, weekdays: r.weekdays ?? [], timezone: r.timezone, recipients: r.recipients ?? [] },
+    nextSendAt: r.next_send_at, lastSentAt: r.last_sent_at, lastError: r.last_error, createdBy: r.created_by, createdAt: r.created_at });
+  const checkSaved = async (res: Response, b: SavedReportInput) => {
+    if (b.filters.app) await stores(res).registry.getApplication(b.filters.app);
+    if (b.schedule?.recipients.length) {
+      const ok = await allowedRecipients(db, me(res).tenantId);
+      const bad = b.schedule.recipients.filter((x) => !ok.has(x.toLowerCase()));
+      if (bad.length) throw new ConflictError(`Reports go only to people of this workspace or its alert list. Not allowed: ${bad.join(', ')}.`);
+    }
+  };
+  app.get('/api/saved-reports', need(), async (_req, res) => {
+    const rows = (await db.query(`SELECT * FROM saved_reports WHERE tenant_id = $1 ORDER BY created_at DESC`, [me(res).tenantId])).rows;
+    res.json({ reports: rows.map(publicSaved), recipients: [...await allowedRecipients(db, me(res).tenantId)].sort(), mail: Boolean(deps.reportMailer) && deps.mailKind !== 'console' });
+  });
+  const writeSaved = async (res: Response, b: SavedReportInput, id?: string) => {
+    await checkSaved(res, b);
+    const sch = b.schedule;
+    const next = sch?.enabled ? nextSend({ time_of_day: sch.timeOfDay, weekdays: sch.weekdays, timezone: sch.timezone }, new Date()) : null;
+    const vals = [me(res).tenantId, b.name, b.reportType, JSON.stringify({ filters: b.filters, custom: b.custom }), Boolean(sch?.enabled), sch?.timeOfDay ?? null, sch?.weekdays ?? [], sch?.timezone ?? 'Asia/Kolkata', JSON.stringify(sch?.recipients ?? []), next];
+    const r = id
+      ? await db.query(`UPDATE saved_reports SET name=$2, report_type=$3, def=$4, schedule_enabled=$5, time_of_day=$6, weekdays=$7, timezone=$8, recipients=$9, next_send_at=$10 WHERE tenant_id=$1 AND id=$11 RETURNING *`, [...vals, id])
+      : await db.query(`INSERT INTO saved_reports (tenant_id, name, report_type, def, schedule_enabled, time_of_day, weekdays, timezone, recipients, next_send_at, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`, [...vals, me(res).email]);
+    if (!r.rows[0]) throw new NotFoundError('Saved report not found.');
+    return publicSaved(r.rows[0]);
+  };
+  app.post('/api/saved-reports', need(CAN_APPROVE), async (req, res) => {
+    const n = Number((await db.query(`SELECT count(*)::int AS n FROM saved_reports WHERE tenant_id = $1`, [me(res).tenantId])).rows[0]?.n ?? 0);
+    if (n >= 50) throw new ConflictError('There are already 50 saved reports. Delete some first.');
+    res.status(201).json({ report: await writeSaved(res, savedReportInput.parse(req.body ?? {})) });
+  });
+  app.put('/api/saved-reports/:id', need(CAN_APPROVE), async (req, res) => {
+    res.json({ report: await writeSaved(res, savedReportInput.parse(req.body ?? {}), uuid.parse(req.params.id)) });
+  });
+  app.delete('/api/saved-reports/:id', need(CAN_APPROVE), async (req, res) => {
+    const r = await db.query(`DELETE FROM saved_reports WHERE tenant_id = $1 AND id = $2 RETURNING id`, [me(res).tenantId, uuid.parse(req.params.id)]);
+    if (!r.rows.length) throw new NotFoundError('Saved report not found.');
+    res.json({ ok: true });
+  });
+  app.post('/api/saved-reports/:id/send', need(CAN_APPROVE), async (req, res) => {
+    if (!deps.reportMailer) throw new ConflictError('Email is not set up on this copy.');
+    const row = (await db.query(`SELECT * FROM saved_reports WHERE tenant_id = $1 AND id = $2`, [me(res).tenantId, uuid.parse(req.params.id)])).rows[0] as any;
+    if (!row) throw new NotFoundError('Saved report not found.');
+    if (!(row.recipients ?? []).length) throw new ConflictError('This report has no recipients. Add some under its schedule.');
+    const out = await sendSavedReport(db, deps.reportMailer, deps.publicUrl ?? '', row);
+    await db.query(`UPDATE saved_reports SET last_sent_at = now(), last_error = $2 WHERE id = $1`, [row.id, out.problems.length ? out.problems.join(' ').slice(0, 500) : null]);
+    res.json(out);
   });
 
   // ---- defects ----

@@ -1,4 +1,5 @@
 import { LiveRecorder } from '../recorder/live.js';
+import { ReportScheduler } from '../reports/scheduled.js';
 import path from 'node:path';
 import { ConsoleMailer, ResendMailer, type Mailer } from '../auth/mailer.js';
 import { AuthService } from '../auth/service.js';
@@ -102,6 +103,7 @@ export function composeDashboard(o: ComposeOptions) {
     },
   });
   const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL });
+  const reportScheduler = new ReportScheduler(o.db, mailer, publicUrl);
 
   // The Test Recorder runs an invisible browser here and shows it in the page, so it also works on a hosted copy.
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
@@ -120,6 +122,8 @@ export function composeDashboard(o: ComposeOptions) {
     alerter,
     engine,
     liveRecorder,
+    reportMailer: mailer,
+    publicUrl,
   });
-  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder };
+  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler };
 }

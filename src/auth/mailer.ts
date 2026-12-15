@@ -3,6 +3,8 @@ export interface MailMessage {
   subject: string;
   text: string;
   html: string;
+  /** Files sent with the message, e.g. a scheduled report. */
+  attachments?: { filename: string; content: Buffer }[];
 }
 
 export interface Mailer {
@@ -19,7 +21,8 @@ export class ResendMailer implements Mailer {
     const res = await (this.o.fetchImpl ?? fetch)('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.o.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: this.o.from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),
+      body: JSON.stringify({ from: this.o.from, to: [m.to], subject: m.subject, text: m.text, html: m.html,
+        ...(m.attachments?.length ? { attachments: m.attachments.map((a) => ({ filename: a.filename, content: a.content.toString('base64') })) } : {}) }),
     });
     if (!res.ok) throw new Error(`Resend refused the email (HTTP ${res.status}). Check RESEND_API_KEY and that QA_MAIL_FROM uses a domain verified in Resend.`);
   }
@@ -30,7 +33,7 @@ export class ConsoleMailer implements Mailer {
   readonly kind = 'console' as const;
   constructor(private readonly log: (line: string) => void = console.log) {}
   async send(m: MailMessage): Promise<void> {
-    this.log(`\n--- Email (not sent: no mail service is set up) ---\nTo: ${m.to}\nSubject: ${m.subject}\n\n${m.text}\n---------------------------------------------------\n`);
+    this.log(`\n--- Email (not sent: no mail service is set up) ---\nTo: ${m.to}\nSubject: ${m.subject}\n\n${m.text}${m.attachments?.length ? `\nAttached: ${m.attachments.map((a) => a.filename).join(', ')}` : ''}\n---------------------------------------------------\n`);
   }
 }
 

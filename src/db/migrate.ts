@@ -531,6 +531,30 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX failure_actions_result ON failure_actions (result_id);
     `,
   },
+  {
+    id: '019_saved_reports',
+    sql: `
+      -- Reports people saved, and when to email them. Recipients must be people of the workspace or its alert list.
+      CREATE TABLE saved_reports (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        report_type text NOT NULL CHECK (report_type IN ('full','execution','coverage','trend','regression','custom')),
+        def jsonb NOT NULL DEFAULT '{}',
+        schedule_enabled boolean NOT NULL DEFAULT false,
+        time_of_day text,
+        weekdays integer[] NOT NULL DEFAULT '{}',
+        timezone text NOT NULL DEFAULT 'Asia/Kolkata',
+        recipients jsonb NOT NULL DEFAULT '[]',
+        next_send_at timestamptz,
+        last_sent_at timestamptz,
+        last_error text,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX saved_reports_due ON saved_reports (next_send_at) WHERE schedule_enabled;
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {
