@@ -46,6 +46,7 @@ import { allowedApps, loadPolicy, mayRunIn, mfaRequiredFor, type Policy } from '
 import { audit } from '../access/audit.js';
 import { registerAccessRoutes } from './access.js';
 import { registerSettingsRoutes } from './settings.js';
+import { matchSuite, registerSetupRoutes } from './appSetup.js';
 import { getSection } from '../settings/store.js';
 import { cleanCustomValues, EDITORS } from '../settings/schema.js';
 import { EnvironmentStore } from '../settings/environments.js';
@@ -85,6 +86,8 @@ export interface DashboardDeps {
   reportMailer?: Mailer;
   /** The dashboard's address, for links in emails. */
   publicUrl?: string;
+  /** For tests: how the connectivity check reaches the application. */
+  fetchImpl?: typeof fetch;
 }
 
 const uuid = z.string().uuid();
@@ -115,6 +118,7 @@ export function suiteLabel(suite: string): string {
   if (k === 'type') return TYPE_LABEL[v] ?? v;
   if (k === 'tag') return v.charAt(0).toUpperCase() + v.slice(1);
   if (k === 'priority') return v.charAt(0).toUpperCase() + v.slice(1) + ' priority';
+  if (k === 'saved') return /^[0-9a-f-]{36}$/.test(v) ? 'Saved suite' : v;
   return v || suite;
 }
 const MAX_DOC_BYTES = 15 * 1024 * 1024;
@@ -135,6 +139,12 @@ const newApp = z.object({
   loginPath: z.string().trim().max(200).regex(/^\//, 'The sign-in page path must start with /').default('/login'),
   successUrlContains: z.string().trim().max(200).optional(),
   description: z.string().trim().max(300).optional(),
+  code: z.string().trim().toUpperCase().regex(/^[A-Z0-9][A-Z0-9_-]{1,19}$/, 'Use 2 to 20 letters, digits, - or _, e.g. FINANCEOS').optional(),
+  appType: z.enum(['web', 'mobile', 'api', 'desktop']).optional(),
+  tech: z.object({ frontend: z.string().trim().max(60).optional(), backend: z.string().trim().max(60).optional(), database: z.string().trim().max(60).optional() }).strict().optional(),
+  tags: z.array(z.string().trim().min(1).max(30)).max(20).optional(),
+  /** Register as a draft ("In Setup"); it cannot run until it is published. */
+  draft: z.boolean().optional(),
 });
 const appPatch = z.object({
   name: z.string().trim().min(2).max(80).optional(),
@@ -519,7 +529,7 @@ export function createDashboard(deps: DashboardDeps) {
         description: a.description, status: a.status, runCount, passTrend,
         // Coverage: share of the application's cases that have an approved test.
         coverage: total ? Math.round((states.approved / total) * 1000) / 10 : 0,
-        id: a.id, name: a.name, baseUrl: a.baseUrl, environment: a.environment, stack: a.stack,
+        id: a.id, name: a.name, baseUrl: a.baseUrl, environment: a.environment, stack: a.stack, code: a.code, appType: a.appType, tags: a.tags,
         cases: total, ...states, notCompiled: Math.max(0, total - compiled.size), lastRun,
       });
     }
@@ -534,11 +544,12 @@ export function createDashboard(deps: DashboardDeps) {
       throw new AuthError('This address points at a private or local network, which a hosted QA server cannot test. Use the application\'s public address.', 400);
     }
     const created = await registry.createApplication({
-      name: b.name, baseUrl: b.baseUrl, environment: b.environment, stack: b.stack,
+      name: b.name, baseUrl: b.baseUrl, environment: b.environment, stack: b.stack ?? [b.tech?.frontend, b.tech?.backend, b.tech?.database].filter(Boolean).join(' · '),
       loginRecipe: { path: b.loginPath, ...(b.successUrlContains ? { successUrlContains: b.successUrlContains } : {}) },
-      description: b.description,
+      description: b.description, code: b.code, appType: b.appType, tech: b.tech, tags: b.tags ? [...new Set(b.tags.map((t) => t.toLowerCase()))] : [], status: b.draft ? 'setup' : 'active',
     });
-    res.status(201).json({ id: created.id, name: created.name });
+    await audit(db, me(res).tenantId, me(res).email, 'application.registered', created.name, { code: created.code, environment: b.environment, draft: Boolean(b.draft) }, req.ip ?? '');
+    res.status(201).json({ id: created.id, name: created.name, code: created.code, status: created.status });
   });
 
   // Edit an application's details, or mark it inactive / archived (and back).
@@ -549,6 +560,7 @@ export function createDashboard(deps: DashboardDeps) {
       throw new AuthError('This address points at a private or local network, which a hosted QA server cannot test. Use the application\'s public address.', 400);
     }
     const id = appId(req);
+    if (b.status === 'active' && (await registry.getApplication(id)).status === 'setup') throw new ConflictError('This application is still in setup. Publish it from its setup page.');
     if (b.status && b.status !== 'active' && manager.hasRunFor(tenantId, id)) {
       throw new AuthError('A run of this application is going or waiting. Wait for it to finish, or cancel it, first.', 409);
     }
@@ -558,15 +570,37 @@ export function createDashboard(deps: DashboardDeps) {
 
   // Test logins: the password goes in, is encrypted at once, and never comes back out.
   app.get('/api/apps/:id/logins', need(), async (req, res) => {
-    res.json({ logins: (await stores(res).registry.listCredentials(appId(req))).map((c) => ({ label: c.label, createdAt: c.createdAt })) });
+    res.json({ logins: (await stores(res).registry.listCredentials(appId(req))).map((c) => ({ label: c.label, createdAt: c.createdAt, environmentId: c.environmentId, environmentName: c.environmentName, environmentKind: c.environmentKind })) });
   });
+  /** Production logins are a separate permission: only owners and admins add or remove them. */
+  const loginScope = async (res: Response, applicationId: string, environmentId: string | null) => {
+    if (!environmentId) return null;
+    const e = await new EnvironmentStore(db, me(res).tenantId).get(environmentId);
+    if (e.applicationId !== applicationId) throw new NotFoundError('That environment belongs to another application.');
+    if (e.kind === 'production' && !CAN_MANAGE.includes(me(res).role)) throw new AuthError('Only owners and admins can add or remove production logins.', 403);
+    return e;
+  };
   app.post('/api/apps/:id/logins', need(CAN_APPROVE), async (req, res) => {
-    const b = loginBody.parse(req.body);
-    const meta = await stores(res).registry.saveCredential(appId(req), b.label, { username: b.username, password: b.password });
-    res.status(201).json({ label: meta.label });
+    const b = loginBody.extend({ environmentId: uuid.nullable().optional() }).parse(req.body);
+    // Without the field (older screens): a login for an application that is itself production belongs to that production environment.
+    let envId = b.environmentId ?? null;
+    if (b.environmentId === undefined) {
+      const p = (await db.query(`SELECT id, kind FROM app_environments WHERE tenant_id = $1 AND application_id = $2 AND is_primary`, [me(res).tenantId, appId(req)])).rows[0] as any;
+      if (p?.kind === 'production') envId = p.id;
+    }
+    const e = await loginScope(res, appId(req), envId);
+    const meta = await stores(res).registry.saveCredential(appId(req), b.label, { username: b.username, password: b.password }, e?.id ?? null);
+    const a = await stores(res).registry.getApplication(appId(req));
+    await audit(db, me(res).tenantId, me(res).email, 'login.saved', `${a.name} · ${b.label}`, { environment: e ? e.name : 'all except production' }, req.ip ?? '');
+    res.status(201).json({ label: meta.label, environmentId: meta.environmentId });
   });
   app.delete('/api/apps/:id/logins/:label', need(CAN_APPROVE), async (req, res) => {
-    await stores(res).registry.deleteCredential(appId(req), z.string().max(80).parse(req.params.label));
+    const envId = typeof req.query.environmentId === 'string' && req.query.environmentId ? uuid.parse(req.query.environmentId) : null;
+    const e = await loginScope(res, appId(req), envId);
+    const label = z.string().max(80).parse(req.params.label);
+    await stores(res).registry.deleteCredential(appId(req), label, e?.id ?? null);
+    const a = await stores(res).registry.getApplication(appId(req));
+    await audit(db, me(res).tenantId, me(res).email, 'login.removed', `${a.name} · ${label}`, { environment: e ? e.name : 'all except production' }, req.ip ?? '');
     res.json({ ok: true });
   });
 
@@ -1303,6 +1337,11 @@ export function createDashboard(deps: DashboardDeps) {
     if (kind === 'tag') return approved.filter((c) => (c.tags ?? []).some((t) => t.toLowerCase() === v));
     if (kind === 'module') return approved.filter((c) => c.section.toLowerCase() === v);
     if (kind === 'priority') return approved.filter((c) => (c.priority ?? 'medium') === v);
+    if (kind === 'saved' && /^[0-9a-f-]{36}$/.test(v)) {
+      const sv = (await db.query(`SELECT filter FROM app_suites WHERE tenant_id = $1 AND application_id = $2 AND id = $3`, [me(res).tenantId, applicationId, v])).rows[0] as any;
+      if (!sv) throw new NotFoundError('That test suite no longer exists.');
+      return approved.filter((c) => matchSuite(sv.filter, c));
+    }
     throw new ConflictError('Unknown test suite.');
   };
   const launch = async (res: Response, a: Awaited<ReturnType<TenantRegistry['getApplication']>>, o: {
@@ -1333,7 +1372,12 @@ export function createDashboard(deps: DashboardDeps) {
     }
     const selected = selectScenarios(await scenarioStore.list(a.id), ids, o.sections);
     if (!selected.length) throw new AuthError('No cases match.', 400);
-    const suite = o.suite ?? (o.ids ? 'custom' : o.sections?.length ? `module:${o.sections[0]}` : 'all');
+    let suite = o.suite ?? (o.ids ? 'custom' : o.sections?.length ? `module:${o.sections[0]}` : 'all');
+    // A saved suite is recorded by its name, which is what people see in the run list.
+    if (suite.startsWith('saved:')) {
+      const sv = (await db.query(`SELECT name FROM app_suites WHERE tenant_id = $1 AND id::text = $2`, [tenantId, suite.slice(6)])).rows[0] as any;
+      if (sv) suite = 'saved:' + sv.name;
+    }
     const workers = Math.min(o.parallel ?? 1, maxParallel);
     try {
       const run = manager.enqueue({
@@ -1388,6 +1432,8 @@ export function createDashboard(deps: DashboardDeps) {
       types: count((c) => [c.testType ?? 'functional']),
       tags: count((c) => c.tags ?? []).slice(0, 30),
       modules: count((c) => [c.section || 'General']).slice(0, 50),
+      saved: await Promise.all(((await db.query(`SELECT id, name, description, filter FROM app_suites WHERE tenant_id = $1 AND application_id = $2 ORDER BY name`, [me(res).tenantId, a.id])).rows as any[])
+        .map(async (x) => ({ id: x.id, name: x.name, description: x.description, filter: x.filter, count: approved.filter((c) => matchSuite(x.filter, c)).length }))),
     });
   });
 
@@ -2019,6 +2065,7 @@ export function createDashboard(deps: DashboardDeps) {
       lastSentAt: a.lastSentAt?.toISOString() ?? null, lastError: a.lastError, emailIsReal: deps.mailKind !== 'console',
     };
   };
+  registerSetupRoutes(app, { db, need, me, scope, registry: (res) => stores(res).registry, blockPrivateTargets: deps.blockPrivateTargets, fetchImpl: deps.fetchImpl });
   registerSettingsRoutes(app, { db, need, me, scope, engine: deps.engine, blockPrivateTargets: deps.blockPrivateTargets, publicAlerts, emailIsReal: deps.mailKind !== 'console' });
   app.get('/api/alerts', need(), async (_req, res) => {
     res.json({ alerts: await publicAlerts(me(res).tenantId) });

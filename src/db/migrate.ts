@@ -695,6 +695,44 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX ai_activity_tenant ON ai_activity (tenant_id, at DESC);
     `,
   },
+  {
+    id: '022_app_setup',
+    sql: `
+      -- Registration details and the six-step setup of each application.
+      ALTER TABLE applications DROP CONSTRAINT applications_status_check;
+      ALTER TABLE applications ADD CONSTRAINT applications_status_check CHECK (status IN ('setup','active','inactive','archived'));
+      ALTER TABLE applications ADD COLUMN code text NOT NULL DEFAULT '';
+      ALTER TABLE applications ADD COLUMN app_type text NOT NULL DEFAULT 'web' CHECK (app_type IN ('web','mobile','api','desktop'));
+      ALTER TABLE applications ADD COLUMN tech jsonb NOT NULL DEFAULT '{}';
+      ALTER TABLE applications ADD COLUMN tags text[] NOT NULL DEFAULT '{}';
+      ALTER TABLE applications ADD COLUMN setup jsonb NOT NULL DEFAULT '{}';
+      UPDATE applications a SET code = x.code FROM (
+        SELECT id, upper(left(COALESCE(NULLIF(regexp_replace(name, '[^A-Za-z0-9]', '', 'g'), ''), 'APP'), 10))
+               || CASE WHEN row_number() OVER (PARTITION BY tenant_id, upper(left(COALESCE(NULLIF(regexp_replace(name, '[^A-Za-z0-9]', '', 'g'), ''), 'APP'), 10)) ORDER BY created_at) > 1
+                       THEN row_number() OVER (PARTITION BY tenant_id, upper(left(COALESCE(NULLIF(regexp_replace(name, '[^A-Za-z0-9]', '', 'g'), ''), 'APP'), 10)) ORDER BY created_at)::text ELSE '' END AS code
+          FROM applications) x WHERE x.id = a.id;
+      CREATE UNIQUE INDEX applications_code ON applications (tenant_id, upper(code)) WHERE code <> '';
+      -- A test login belongs to one environment, or (no environment) to every environment except production.
+      ALTER TABLE credentials ADD COLUMN environment_id uuid REFERENCES app_environments(id) ON DELETE CASCADE;
+      ALTER TABLE credentials DROP CONSTRAINT credentials_application_id_label_key;
+      CREATE UNIQUE INDEX credentials_label_env ON credentials (application_id, label, COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid));
+      -- Logins of an application that is itself production keep working there.
+      UPDATE credentials c SET environment_id = e.id FROM app_environments e
+        WHERE e.application_id = c.application_id AND e.is_primary AND e.kind = 'production';
+      -- Named test suites: a saved choice of cases by type, tag, module, priority or id.
+      CREATE TABLE app_suites (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        description text NOT NULL DEFAULT '',
+        filter jsonb NOT NULL DEFAULT '{}',
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, name)
+      );
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

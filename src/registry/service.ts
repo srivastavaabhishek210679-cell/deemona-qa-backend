@@ -17,10 +17,29 @@ export interface Application {
   description: string;
   /** Only active applications can be run, by hand or on a schedule. */
   status: AppStatus;
+  /** Short unique code, e.g. FINANCEOS. */
+  code: string;
+  appType: AppType;
+  tech: AppTech;
+  tags: string[];
+  setup: AppSetup;
   createdAt: string;
 }
 
-export type AppStatus = 'active' | 'inactive' | 'archived';
+/** "setup" is a draft: registered, not yet published, cannot run. */
+export type AppStatus = 'setup' | 'active' | 'inactive' | 'archived';
+export type AppType = 'web' | 'mobile' | 'api' | 'desktop';
+export interface AppTech { frontend?: string; backend?: string; database?: string }
+/** What the six-step setup has recorded beyond the application's own fields. */
+export interface AppSetup {
+  integrations?: { confirmed?: boolean; jiraProject?: string; githubRepo?: string; notes?: string };
+  testSetup?: { noLogin?: boolean };
+  testData?: { confirmed?: boolean; notes?: string; seedPlan?: unknown; seedBeforeRuns?: boolean };
+  team?: { confirmed?: boolean };
+  publishedAt?: string;
+  publishedBy?: string;
+}
+export interface CredentialScope { id: string; kind: string }
 
 /** How to sign in to an application's web form. Every field is optional; defaults suit most forms. */
 export interface LoginRecipe {
@@ -37,6 +56,10 @@ export interface CredentialMeta {
   applicationId: string;
   label: string;
   createdAt: string;
+  /** Null: every environment except production. */
+  environmentId?: string | null;
+  environmentName?: string | null;
+  environmentKind?: string | null;
 }
 
 export interface TestLogin {
@@ -58,6 +81,11 @@ const appFromRow = (r: any): Application => ({
   notes: r.notes ?? '',
   description: r.description ?? '',
   status: (r.status ?? 'active') as AppStatus,
+  code: r.code ?? '',
+  appType: (r.app_type ?? 'web') as AppType,
+  tech: (r.tech ?? {}) as AppTech,
+  tags: r.tags ?? [],
+  setup: (r.setup ?? {}) as AppSetup,
   createdAt: new Date(r.created_at).toISOString(),
 });
 
@@ -157,12 +185,15 @@ export class TenantRegistry {
     return appFromRow(rows[0]);
   }
 
-  async createApplication(input: { name: string; baseUrl: string; environment?: string; stack?: string; loginRecipe?: LoginRecipe; description?: string }) {
+  async createApplication(input: { name: string; baseUrl: string; environment?: string; stack?: string; loginRecipe?: LoginRecipe; description?: string;
+    code?: string; appType?: AppType; tech?: AppTech; tags?: string[]; status?: AppStatus }) {
+    const code = (input.code || input.name.replace(/[^A-Za-z0-9]/g, '').slice(0, 10) || 'APP').toUpperCase();
     try {
       const { rows } = await this.db.query(
-        `INSERT INTO applications (tenant_id, name, base_url, environment, stack, login_recipe, description)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING *`,
-        [this.tenantId, input.name, input.baseUrl, input.environment ?? 'staging', input.stack ?? '', JSON.stringify(input.loginRecipe ?? {}), input.description ?? ''],
+        `INSERT INTO applications (tenant_id, name, base_url, environment, stack, login_recipe, description, code, app_type, tech, tags, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12) RETURNING *`,
+        [this.tenantId, input.name, input.baseUrl, input.environment ?? 'staging', input.stack ?? '', JSON.stringify(input.loginRecipe ?? {}), input.description ?? '',
+          code, input.appType ?? 'web', JSON.stringify(input.tech ?? {}), input.tags ?? [], input.status ?? 'active'],
       );
       // Every application starts with one environment: its own address.
       const env = input.environment ?? 'staging';
@@ -171,7 +202,7 @@ export class TenantRegistry {
       return appFromRow(rows[0]);
     } catch (e: any) {
       if (e?.code === '23505' || String(e?.message).includes('unique')) {
-        throw new ConflictError(`An application named "${input.name}" already exists.`);
+        throw new ConflictError(String(e?.message).includes('applications_code') ? `Another application already uses the code ${code}.` : `An application named "${input.name}" already exists.`);
       }
       throw e;
     }
@@ -179,16 +210,18 @@ export class TenantRegistry {
 
   async updateApplication(
     id: string,
-    patch: Partial<{ name: string; baseUrl: string; environment: string; stack: string; loginRecipe: LoginRecipe; siteMap: string; notes: string; description: string; status: AppStatus }>,
+    patch: Partial<{ name: string; baseUrl: string; environment: string; stack: string; loginRecipe: LoginRecipe; siteMap: string; notes: string; description: string; status: AppStatus;
+      code: string; appType: AppType; tech: AppTech; tags: string[]; setup: AppSetup }>,
   ) {
     const current = await this.getApplication(id);
     const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) };
     try {
       const { rows } = await this.db.query(
         `UPDATE applications SET name = $3, base_url = $4, environment = $5, stack = $6, login_recipe = $7::jsonb, site_map = $8, notes = $9,
-                 description = $10, status = $11
+                 description = $10, status = $11, code = $12, app_type = $13, tech = $14, tags = $15, setup = $16
           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
-        [this.tenantId, id, next.name, next.baseUrl, next.environment, next.stack, JSON.stringify(next.loginRecipe ?? {}), next.siteMap ?? '', next.notes ?? '', next.description ?? '', next.status ?? 'active'],
+        [this.tenantId, id, next.name, next.baseUrl, next.environment, next.stack, JSON.stringify(next.loginRecipe ?? {}), next.siteMap ?? '', next.notes ?? '', next.description ?? '', next.status ?? 'active',
+          (next.code || '').toUpperCase(), next.appType ?? 'web', JSON.stringify(next.tech ?? {}), next.tags ?? [], JSON.stringify(next.setup ?? {})],
       );
       if (patch.baseUrl !== undefined || patch.environment !== undefined) {
         await this.db.query(`UPDATE app_environments SET base_url = $3, kind = $4 WHERE tenant_id = $1 AND application_id = $2 AND is_primary`, [this.tenantId, id, next.baseUrl, next.environment]);
@@ -196,7 +229,7 @@ export class TenantRegistry {
       return appFromRow(rows[0]);
     } catch (e: any) {
       if (e?.code === '23505' || String(e?.message).includes('unique')) {
-        throw new ConflictError(`An application named "${next.name}" already exists.`);
+        throw new ConflictError(String(e?.message).includes('applications_code') ? `Another application already uses the code ${(next.code || '').toUpperCase()}.` : `An application named "${next.name}" already exists.`);
       }
       throw e;
     }
@@ -212,27 +245,35 @@ export class TenantRegistry {
 
   // ---- Credentials -------------------------------------------------------
 
-  async saveCredential(applicationId: string, label: string, login: TestLogin): Promise<CredentialMeta> {
+  /**
+   * Saves a test login. With an environment it is used only there; without one it is used in every
+   * environment except production (a production environment only ever uses its own logins).
+   */
+  async saveCredential(applicationId: string, label: string, login: TestLogin, environmentId: string | null = null): Promise<CredentialMeta> {
     await this.getApplication(applicationId); // confirms it belongs to this tenant
+    if (environmentId) {
+      const e = (await this.db.query(`SELECT id FROM app_environments WHERE tenant_id = $1 AND application_id = $2 AND id = $3`, [this.tenantId, applicationId, environmentId])).rows[0];
+      if (!e) throw new NotFoundError('That environment belongs to another application.');
+    }
     const sealed = this.vault.seal(this.tenantId, JSON.stringify(login));
-    const { rows } = await this.db.query(
-      `INSERT INTO credentials (tenant_id, application_id, label, ciphertext, iv, auth_tag)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (application_id, label)
-       DO UPDATE SET ciphertext = EXCLUDED.ciphertext, iv = EXCLUDED.iv, auth_tag = EXCLUDED.auth_tag
-       RETURNING id, application_id, label, created_at`,
-      [this.tenantId, applicationId, label, sealed.ciphertext, sealed.iv, sealed.authTag],
-    );
+    const rows = await this.db.tx(async (t) => {
+      await t.query(`DELETE FROM credentials WHERE tenant_id = $1 AND application_id = $2 AND label = $3 AND environment_id IS NOT DISTINCT FROM $4::uuid`, [this.tenantId, applicationId, label, environmentId]);
+      return (await t.query(
+        `INSERT INTO credentials (tenant_id, application_id, label, ciphertext, iv, auth_tag, environment_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, application_id, label, created_at, environment_id`,
+        [this.tenantId, applicationId, label, sealed.ciphertext, sealed.iv, sealed.authTag, environmentId],
+      )).rows;
+    });
     const r = rows[0] as any;
-    return { id: r.id, applicationId: r.application_id, label: r.label, createdAt: new Date(r.created_at).toISOString() };
+    return { id: r.id, applicationId: r.application_id, label: r.label, createdAt: new Date(r.created_at).toISOString(), environmentId: r.environment_id ?? null };
   }
 
-  /** Metadata only. Secrets are never listed. */
   async listCredentials(applicationId: string): Promise<CredentialMeta[]> {
     await this.getApplication(applicationId);
     const { rows } = await this.db.query(
-      `SELECT id, application_id, label, created_at FROM credentials
-        WHERE tenant_id = $1 AND application_id = $2 ORDER BY label`,
+      `SELECT c.id, c.application_id, c.label, c.created_at, c.environment_id, e.name AS env_name, e.kind AS env_kind FROM credentials c
+         LEFT JOIN app_environments e ON e.id = c.environment_id
+        WHERE c.tenant_id = $1 AND c.application_id = $2 ORDER BY c.label, e.name NULLS FIRST`,
       [this.tenantId, applicationId],
     );
     return rows.map((r: any) => ({
@@ -240,13 +281,16 @@ export class TenantRegistry {
       applicationId: r.application_id,
       label: r.label,
       createdAt: new Date(r.created_at).toISOString(),
+      environmentId: r.environment_id ?? null,
+      environmentName: r.env_name ?? null,
+      environmentKind: r.env_kind ?? null,
     }));
   }
 
-  async deleteCredential(applicationId: string, label: string): Promise<void> {
+  async deleteCredential(applicationId: string, label: string, environmentId: string | null = null): Promise<void> {
     const { rows } = await this.db.query(
-      'DELETE FROM credentials WHERE tenant_id = $1 AND application_id = $2 AND label = $3 RETURNING id',
-      [this.tenantId, applicationId, label],
+      'DELETE FROM credentials WHERE tenant_id = $1 AND application_id = $2 AND label = $3 AND environment_id IS NOT DISTINCT FROM $4::uuid RETURNING id',
+      [this.tenantId, applicationId, label, environmentId],
     );
     if (!rows[0]) throw new NotFoundError('Credential not found.');
   }
@@ -255,14 +299,19 @@ export class TenantRegistry {
    * For the test runner only. Not exposed through the HTTP API.
    * Returns decrypted logins keyed by label (for example "A-owner").
    */
-  async loadLoginsForRun(applicationId: string): Promise<Record<string, TestLogin>> {
+  async loadLoginsForRun(applicationId: string, env?: CredentialScope): Promise<Record<string, TestLogin>> {
     await this.getApplication(applicationId);
+    // Without an environment: the application's own (primary) environment.
+    const scope = env ?? ((await this.db.query(`SELECT id, kind FROM app_environments WHERE tenant_id = $1 AND application_id = $2 AND is_primary`, [this.tenantId, applicationId])).rows[0] as CredentialScope | undefined);
     const { rows } = await this.db.query(
       `SELECT label, ciphertext, iv, auth_tag FROM credentials
-        WHERE tenant_id = $1 AND application_id = $2`,
-      [this.tenantId, applicationId],
+        WHERE tenant_id = $1 AND application_id = $2
+          AND (environment_id = $3::uuid OR (environment_id IS NULL AND $4 <> 'production'))
+        ORDER BY (environment_id IS NULL) DESC`,
+      [this.tenantId, applicationId, scope?.id ?? null, scope?.kind ?? 'other'],
     );
     const out: Record<string, TestLogin> = {};
+    // Environment-specific logins come last, so they replace a general login with the same label.
     for (const r of rows as any[]) {
       out[r.label] = JSON.parse(
         this.vault.open(this.tenantId, { ciphertext: r.ciphertext, iv: r.iv, authTag: r.auth_tag }),

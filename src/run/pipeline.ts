@@ -11,7 +11,7 @@ import { TenantRegistry } from '../registry/service.js';
 import { DbVisualStore } from '../runner/visual.js';
 import { PlaywrightExecutor, type CompiledTest, type CompiledTestContext } from '../runner/playwrightExecutor.js';
 import { ScenarioStore, type StoredScenario } from '../scenarios/store.js';
-import { runSeed } from '../seed/seed.js';
+import { runSeed, seedPlanSchema } from '../seed/seed.js';
 import { isExclusiveCase } from './parallel.js';
 
 export interface RunRequest {
@@ -88,12 +88,20 @@ export async function runApplication(req: RunRequest): Promise<RunOutcome> {
   await runStore.markStarted(runId);
 
   try {
-    const logins = await registry.loadLoginsForRun(app.id);
+    const logins = await registry.loadLoginsForRun(app.id, env ? { id: envId!, kind: env.kind } : undefined);
 
     let vars: Record<string, unknown> = {};
     let seedLog: string[] = [];
-    if (req.seedPlan) {
-      const seeded = await runSeed(req.seedPlan, { baseUrl: app.baseUrl, logins, runKey: runId, signal: req.signal });
+    // The application's own test-data plan (Setup > Test Data), when it asks to run before each run.
+    // It never runs against production.
+    const td = app.setup?.testData;
+    let plan = req.seedPlan;
+    if (!plan && td?.seedBeforeRuns && td.seedPlan && app.environment !== 'production') {
+      const parsed = seedPlanSchema.safeParse(td.seedPlan);
+      if (parsed.success) plan = parsed.data;
+    }
+    if (plan) {
+      const seeded = await runSeed(plan, { baseUrl: app.baseUrl, logins, runKey: runId, signal: req.signal });
       vars = seeded.vars;
       seedLog = seeded.log;
     }
