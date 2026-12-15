@@ -1,3 +1,4 @@
+import { loadPolicy } from '../access/policy.js';
 import { LiveRecorder } from '../recorder/live.js';
 import { ReportScheduler } from '../reports/scheduled.js';
 import path from 'node:path';
@@ -57,7 +58,10 @@ export function composeDashboard(o: ComposeOptions) {
       ? new ResendMailer({ apiKey: config.RESEND_API_KEY, from: config.QA_MAIL_FROM })
       : new ConsoleMailer());
 
-  const auth = new AuthService(o.db, mailer, { publicUrl, allowRegistration: isTrue(config.QA_ALLOW_REGISTRATION) });
+  const auth = new AuthService(o.db, mailer, {
+    publicUrl, allowRegistration: isTrue(config.QA_ALLOW_REGISTRATION), vault: o.vault,
+    rules: async (tenantId) => { const p = await loadPolicy(o.db, tenantId); return { sessionDays: p.sessionDays, idleMinutes: p.idleMinutes }; },
+  });
 
   const evidenceDir = path.join(o.dataDir, 'evidence');
   const blockPrivateTargets = Boolean(config.QA_PUBLIC_URL) && !/^(localhost|127\.|\[::1\])/.test(publicHost);

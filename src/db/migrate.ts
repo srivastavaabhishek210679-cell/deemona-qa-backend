@@ -555,6 +555,89 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX saved_reports_due ON saved_reports (next_send_at) WHERE schedule_enabled;
     `,
   },
+  {
+    id: '020_access',
+    sql: `
+      -- Two more roles: QA Manager (runs the team, approves) and QA Engineer (writes cases, cannot approve).
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+      ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner','admin','qa_manager','qa_lead','qa_engineer','tester','viewer'));
+      ALTER TABLE users ADD COLUMN last_login_at timestamptz;
+      ALTER TABLE users ADD COLUMN disabled_by text;
+      -- Two-step sign-in with an authenticator app. The secret is encrypted with the master key.
+      ALTER TABLE users ADD COLUMN mfa_secret text;
+      ALTER TABLE users ADD COLUMN mfa_enabled_at timestamptz;
+      ALTER TABLE users ADD COLUMN mfa_recovery jsonb NOT NULL DEFAULT '[]';
+      ALTER TABLE users ADD COLUMN mfa_last_step bigint NOT NULL DEFAULT 0;
+      ALTER TABLE sessions ADD COLUMN last_seen_at timestamptz NOT NULL DEFAULT now();
+      ALTER TABLE sessions ADD COLUMN ip text NOT NULL DEFAULT '';
+      ALTER TABLE sessions ADD COLUMN user_agent text NOT NULL DEFAULT '';
+      ALTER TABLE auth_tokens DROP CONSTRAINT IF EXISTS auth_tokens_purpose_check;
+      ALTER TABLE auth_tokens ADD CONSTRAINT auth_tokens_purpose_check CHECK (purpose IN ('verify','reset','mfa'));
+
+      CREATE TABLE teams (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        description text NOT NULL DEFAULT '',
+        lead_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, name)
+      );
+      CREATE TABLE team_members (
+        team_id uuid NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (team_id, user_id)
+      );
+      -- Which applications a person or a team may see, when application-level access is on.
+      CREATE TABLE app_grants (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        user_id uuid REFERENCES users(id) ON DELETE CASCADE,
+        team_id uuid REFERENCES teams(id) ON DELETE CASCADE,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        CHECK ((user_id IS NULL) <> (team_id IS NULL))
+      );
+      CREATE UNIQUE INDEX app_grants_user ON app_grants (application_id, user_id) WHERE user_id IS NOT NULL;
+      CREATE UNIQUE INDEX app_grants_team ON app_grants (application_id, team_id) WHERE team_id IS NOT NULL;
+      CREATE TABLE access_policies (
+        tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        body jsonb NOT NULL DEFAULT '{}',
+        updated_by text NOT NULL DEFAULT '',
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      -- Critical changes waiting for a second person.
+      CREATE TABLE approval_requests (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        action text NOT NULL,
+        payload jsonb NOT NULL,
+        summary text NOT NULL,
+        requested_by text NOT NULL,
+        requested_by_id uuid,
+        status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','cancelled','failed')),
+        decided_by text,
+        decided_at timestamptz,
+        note text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL DEFAULT now() + interval '7 days'
+      );
+      CREATE INDEX approval_requests_tenant ON approval_requests (tenant_id, status, created_at DESC);
+      -- Who did what. Only ever added to; nothing in the dashboard edits or deletes it.
+      CREATE TABLE audit_events (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        at timestamptz NOT NULL DEFAULT now(),
+        actor text NOT NULL DEFAULT '',
+        action text NOT NULL,
+        target text NOT NULL DEFAULT '',
+        detail jsonb NOT NULL DEFAULT '{}',
+        ip text NOT NULL DEFAULT ''
+      );
+      CREATE INDEX audit_events_tenant ON audit_events (tenant_id, at DESC);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

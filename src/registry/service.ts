@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Db } from '../db/index.js';
 import { Vault, sha256Hex } from '../crypto/vault.js';
 
-export type Role = 'owner' | 'admin' | 'qa_lead' | 'tester' | 'viewer';
+export type Role = 'owner' | 'admin' | 'qa_manager' | 'qa_lead' | 'qa_engineer' | 'tester' | 'viewer';
 
 export interface Application {
   id: string;
@@ -132,17 +132,21 @@ export class TenantRegistry {
     private readonly db: Db,
     private readonly vault: Vault,
     private readonly tenantId: string,
+    /** Applications this person may see. null means every application of the workspace. */
+    readonly allowedApps: string[] | null = null,
   ) {}
 
   async listApplications(): Promise<Application[]> {
     const { rows } = await this.db.query(
-      'SELECT * FROM applications WHERE tenant_id = $1 ORDER BY name',
-      [this.tenantId],
+      'SELECT * FROM applications WHERE tenant_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[])) ORDER BY name',
+      [this.tenantId, this.allowedApps],
     );
     return rows.map(appFromRow);
   }
 
   async getApplication(id: string): Promise<Application> {
+    // Outside the person's allowed applications, an application is "not found", the same as in another workspace.
+    if (this.allowedApps && !this.allowedApps.includes(id)) throw new NotFoundError('Application not found.');
     const { rows } = await this.db.query('SELECT * FROM applications WHERE tenant_id = $1 AND id = $2', [
       this.tenantId,
       id,

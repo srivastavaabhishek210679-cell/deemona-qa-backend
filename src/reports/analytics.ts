@@ -3,6 +3,8 @@ import type { Db } from '../db/index.js';
 /** What a report covers. Every report, export and scheduled email goes through these. */
 export interface ReportFilters {
   app?: string | null;
+  /** The applications the viewer may see (application-level access); null or missing means all. */
+  apps?: string[] | null;
   /** A run's suite, e.g. "all", "type:regression", "tag:smoke". */
   suite?: string | null;
   environment?: string | null;
@@ -41,8 +43,9 @@ async function loadRuns(db: Db, tenantId: string, f: ReportFilters, from: Date, 
         AND ($6::text IS NULL OR environment = $6)
         AND ($7::text IS NULL OR triggered_by = $7)
         AND ($8::text IS NULL OR name ILIKE '%' || $8 || '%')
+        AND ($9::uuid[] IS NULL OR application_id = ANY($9::uuid[]))
       ORDER BY created_at DESC LIMIT 20000`,
-    [tenantId, from, to, f.app ?? null, f.suite || null, f.environment || null, f.person || null, f.release || null],
+    [tenantId, from, to, f.app ?? null, f.suite || null, f.environment || null, f.person || null, f.release || null, f.apps ?? null],
   );
   return rows as RunRow[];
 }
@@ -124,7 +127,7 @@ export async function buildReport(db: Db, tenantId: string, f: ReportFilters) {
      SELECT s.application_id, a.name AS app_name, s.external_id, COALESCE(NULLIF(s.section, ''), 'General') AS module, s.test_type, COALESCE(cur.status = 'approved', false) AS covered
        FROM scenarios s JOIN applications a ON a.id = s.application_id
        LEFT JOIN cur ON cur.application_id = s.application_id AND cur.scenario_external_id = s.external_id
-      WHERE s.tenant_id = $1 AND a.status <> 'archived' AND ($2::uuid IS NULL OR s.application_id = $2::uuid)`, [tenantId, f.app ?? null])).rows as any[];
+      WHERE s.tenant_id = $1 AND a.status <> 'archived' AND ($2::uuid IS NULL OR s.application_id = $2::uuid) AND ($3::uuid[] IS NULL OR s.application_id = ANY($3::uuid[]))`, [tenantId, f.app ?? null, f.apps ?? null])).rows as any[];
   const covered = cases.filter((c) => c.covered).length;
   const groupCov = (key: (c: any) => string) => {
     const m = new Map<string, { name: string; total: number; covered: number }>();
@@ -146,8 +149,8 @@ export async function buildReport(db: Db, tenantId: string, f: ReportFilters) {
   const defects = (await db.query(
     `SELECT d.status, d.severity, d.application_id, COALESCE(NULLIF(s.section, ''), 'General') AS module, d.created_at
        FROM defects d LEFT JOIN scenarios s ON s.application_id = d.application_id AND s.external_id = d.scenario_external_id
-      WHERE d.tenant_id = $1 AND d.created_at >= $2 AND d.created_at < $3 AND ($4::uuid IS NULL OR d.application_id = $4::uuid)`,
-    [tenantId, f.from, f.to, f.app ?? null])).rows as any[];
+      WHERE d.tenant_id = $1 AND d.created_at >= $2 AND d.created_at < $3 AND ($4::uuid IS NULL OR d.application_id = $4::uuid) AND ($5::uuid[] IS NULL OR d.application_id = ANY($5::uuid[]))`,
+    [tenantId, f.from, f.to, f.app ?? null, f.apps ?? null])).rows as any[];
   const dcount = (pred: (d: any) => boolean) => defects.filter(pred).length;
   const defectSummary = {
     total: defects.length, open: dcount((d) => d.status === 'open'), inProgress: dcount((d) => d.status === 'in_progress'),

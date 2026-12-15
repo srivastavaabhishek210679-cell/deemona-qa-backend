@@ -41,6 +41,10 @@ import { allowedRecipients, nextSend, savedReportInput, sendSavedReport, type Sa
 import type { Mailer } from '../auth/mailer.js';
 import { LiveRecorder, RecorderError, availableBrowsers, type LiveSession } from '../recorder/live.js';
 import { codeFor, stepRowsFor } from '../recorder/steps.js';
+import { CAN_APPROVE, CAN_AUTHOR, CAN_MANAGE, CAN_RUN, CAN_TEAMS } from '../access/roles.js';
+import { allowedApps, loadPolicy, mayRunIn, mfaRequiredFor, type Policy } from '../access/policy.js';
+import { audit } from '../access/audit.js';
+import { registerAccessRoutes } from './access.js';
 import { aiInsights, basicInsights } from '../recorder/insights.js';
 
 export type { StartRun } from '../run/manager.js';
@@ -88,8 +92,6 @@ const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dash
 export type CaseState = 'not_compiled' | 'pending_review' | 'approved' | 'rejected';
 
 const COOKIE = 'qa_session';
-/** Roles that may run tests against an application marked production. */
-const CAN_RUN_PROD: Role[] = ['owner', 'admin', 'qa_lead'];
 const RUN_CONFIG_FORMAT = 'deemona-qa/run-config@1';
 /** A production run that has not been confirmed by typing the application's name. */
 class ProductionConfirmError extends Error {
@@ -110,9 +112,6 @@ export function suiteLabel(suite: string): string {
   if (k === 'priority') return v.charAt(0).toUpperCase() + v.slice(1) + ' priority';
   return v || suite;
 }
-const CAN_RUN: Role[] = ['owner', 'admin', 'qa_lead', 'tester'];
-const CAN_APPROVE: Role[] = ['owner', 'admin', 'qa_lead'];
-const CAN_MANAGE: Role[] = ['owner', 'admin'];
 const MAX_DOC_BYTES = 15 * 1024 * 1024;
 const SECRET_LIKE = /password|passwd|secret|token|api.?key|otp|pin\b|@.*\.|^\+?\d[\d -]{8,}$/i;
 const DOC_TYPES: Record<string, (b: Buffer) => boolean> = {
@@ -236,28 +235,71 @@ export function createDashboard(deps: DashboardDeps) {
       res.status(401).json({ error: 'Please sign in.' });
       return;
     }
+    const policy = await loadPolicy(db, s.user.tenantId);
+    res.locals.user = s.user;
+    res.locals.token = s.token;
+    res.locals.policy = policy;
+    // Two-step sign-in required by the workspace and not set up yet: only the setup itself is allowed.
+    if (mfaRequiredFor(policy, s.user.role) && !s.user.mfa && !req.path.startsWith('/api/me/')) {
+      res.status(403).json({ error: 'Your workspace requires two-step sign-in. Set it up to continue.', mfaSetupRequired: true });
+      return;
+    }
     if (roles && !roles.includes(s.user.role)) {
       res.status(403).json({ error: 'Your role does not allow this.' });
       return;
     }
-    res.locals.user = s.user;
-    res.locals.token = s.token;
+    const allowed = await allowedApps(db, s.user.tenantId, s.user.userId, s.user.role, policy);
+    res.locals.allowed = allowed;
+    if (allowed && !(await resourceVisible(req, s.user.tenantId, new Set(allowed)))) {
+      res.status(404).json({ error: 'Not found.' });
+      return;
+    }
     next();
   };
+
+  /** With application-level access on: is the application behind this address one the person may see? */
+  const resourceVisible = async (req: Request, tenantId: string, ok: Set<string>): Promise<boolean> => {
+    const isId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v);
+    const p = req.params as Record<string, string | undefined>;
+    const one = async (sql: string, id: string) => {
+      const r = (await db.query(sql, [tenantId, id])).rows[0] as any;
+      return !r || ok.has(r.application_id); // unknown ids fall through to the route's own "not found"
+    };
+    if (req.path.startsWith('/api/apps/') && isId(p.id)) return ok.has(p.id);
+    if (isId(p.rid) && req.path.startsWith('/api/run-results/')) return one(`SELECT r.application_id FROM run_results rr JOIN runs r ON r.id = rr.run_id WHERE rr.tenant_id = $1 AND rr.id = $2`, p.rid);
+    if (isId(p.id) && req.path.startsWith('/api/test-runs/')) return one(`SELECT application_id FROM runs WHERE tenant_id = $1 AND id = $2`, p.id);
+    if (isId(p.runId)) return one(`SELECT application_id FROM runs WHERE tenant_id = $1 AND id = $2`, p.runId);
+    if (isId(p.id) && req.path.startsWith('/api/defects/')) return one(`SELECT application_id FROM defects WHERE tenant_id = $1 AND id = $2`, p.id);
+    if (isId(p.id) && req.path.startsWith('/api/schedules/')) return one(`SELECT application_id FROM schedules WHERE tenant_id = $1 AND id = $2`, p.id);
+    if (p.id && req.path.startsWith('/api/queue/')) {
+      const q = manager.queuedFor(tenantId).find((x) => x.id === p.id);
+      return !q || ok.has(q.applicationId);
+    }
+    return true;
+  };
+  /** The applications the person may see (null: all). */
+  const scope = (res: Response) => (res.locals.allowed ?? null) as string[] | null;
+  const visible = (res: Response, appIdV: string) => { const a = scope(res); return !a || a.includes(appIdV); };
+  const policyOf = (res: Response) => res.locals.policy as Policy;
+  const clientOf = (req: Request) => ({ ip: req.ip ?? '', userAgent: (req.header('user-agent') ?? '').slice(0, 300) });
 
   const me = (res: Response) => res.locals.user as SessionUser;
   const stores = (res: Response) => {
     const tenantId = me(res).tenantId;
     return {
       tenantId,
-      registry: new TenantRegistry(db, vault, tenantId),
+      registry: new TenantRegistry(db, vault, tenantId, scope(res)),
       compiledStore: new CompiledTestStore(db, tenantId),
       scenarioStore: new ScenarioStore(db, tenantId),
       recordingStore: new RecordingStore(db, tenantId),
       repairStore: new RepairStore(db, tenantId),
     };
   };
-  const publicUser = (u: SessionUser) => ({ email: u.email, fullName: u.fullName, role: u.role, workspace: u.workspace, canRun: CAN_RUN.includes(u.role), canApprove: CAN_APPROVE.includes(u.role), canManage: CAN_MANAGE.includes(u.role) });
+  const publicUser = (u: SessionUser, policy?: Policy) => ({
+    email: u.email, fullName: u.fullName, role: u.role, workspace: u.workspace, mfa: Boolean(u.mfa),
+    mfaSetupRequired: policy ? mfaRequiredFor(policy, u.role) && !u.mfa : false,
+    canRun: CAN_RUN.includes(u.role), canAuthor: CAN_AUTHOR.includes(u.role), canApprove: CAN_APPROVE.includes(u.role), canTeams: CAN_TEAMS.includes(u.role), canManage: CAN_MANAGE.includes(u.role),
+  });
 
   // ---- sign-in, sign-up and passwords (no session needed) ----
   app.get('/auth/config', (_req, res) => {
@@ -266,7 +308,7 @@ export function createDashboard(deps: DashboardDeps) {
 
   app.get('/auth/me', async (req, res) => {
     const s = await sessionOf(req);
-    res.json({ user: s ? publicUser(s.user) : null });
+    res.json({ user: s ? publicUser(s.user, await loadPolicy(db, s.user.tenantId)) : null });
   });
 
   app.post('/auth/register', async (req, res) => {
@@ -300,15 +342,49 @@ export function createDashboard(deps: DashboardDeps) {
     const ip = req.ip ?? '?';
     const key = `${ip}|${b.email.toLowerCase()}`;
     if (!loginByAddress.take(ip) || !loginByEmail.take(key)) throw tooMany();
-    const r = await auth.login(b.email, b.password);
+    let r;
+    try {
+      r = await auth.login(b.email, b.password, clientOf(req));
+    } catch (e) {
+      const t = await auth.tenantOfEmail(b.email).catch(() => null);
+      if (t) await audit(db, t, b.email.toLowerCase(), 'auth.login_failed', b.email.toLowerCase(), {}, ip);
+      throw e;
+    }
+    if (r.mfaTicket) {
+      res.json({ mfaRequired: true, ticket: r.mfaTicket });
+      return;
+    }
     loginByEmail.clear(key);
+    setCookie(res, r.token!, r.maxAgeSeconds!);
+    await audit(db, r.user.tenantId, r.user.email, 'auth.login', r.user.email, {}, ip);
+    res.json({ user: publicUser(r.user, await loadPolicy(db, r.user.tenantId)) });
+  });
+
+  // The second step of signing in, with a code from the authenticator app.
+  const mfaByAddress = new RateLimiter(20 * k, 15 * 60_000);
+  app.post('/auth/login/mfa', async (req, res) => {
+    const b = z.object({ ticket: secret, code: z.string().trim().min(6).max(20) }).parse(req.body);
+    const ip = req.ip ?? '?';
+    if (!mfaByAddress.take(ip) || !loginByAddress.take(ip)) throw tooMany();
+    let r;
+    try {
+      r = await auth.loginMfa(b.ticket, b.code, clientOf(req));
+    } catch (e) {
+      const who = (await db.query(`SELECT u.tenant_id, u.email FROM auth_tokens a JOIN users u ON u.id = a.user_id WHERE a.token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [b.ticket]).catch(() => ({ rows: [] }))).rows[0] as any;
+      if (who) await audit(db, who.tenant_id, who.email, 'auth.mfa_failed', who.email, {}, ip);
+      throw e;
+    }
     setCookie(res, r.token, r.maxAgeSeconds);
-    res.json({ user: publicUser(r.user) });
+    await audit(db, r.user.tenantId, r.user.email, 'auth.login', r.user.email, { mfa: true }, ip);
+    if (r.usedRecovery) await audit(db, r.user.tenantId, r.user.email, 'mfa.recovery_used', r.user.email, {}, ip);
+    res.json({ user: publicUser(r.user, await loadPolicy(db, r.user.tenantId)), usedRecovery: r.usedRecovery });
   });
 
   app.post('/auth/logout', async (req, res) => {
     const token = readCookie(req, COOKIE);
+    const s = await sessionOf(req);
     if (token) await auth.logout(token);
+    if (s) await audit(db, s.user.tenantId, s.user.email, 'auth.logout', s.user.email, {}, req.ip ?? '');
     clearCookie(res);
     res.json({ ok: true });
   });
@@ -334,18 +410,8 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ ok: true });
   });
 
-  // ---- team ----
-  app.get('/api/team', need(), async (_req, res) => {
-    res.json({ members: await auth.team(me(res).tenantId) });
-  });
-
-  app.post('/api/team/invite', need(CAN_MANAGE), async (req, res) => {
-    const b = z.object({ email, role: z.enum(['admin', 'qa_lead', 'tester', 'viewer']) }).parse(req.body);
-    // An admin may not create another admin; only an owner can.
-    if (b.role === 'admin' && me(res).role !== 'owner') throw new AuthError('Only an owner can invite an admin.', 403);
-    await auth.invite(me(res).tenantId, b.email, b.role);
-    res.json({ ok: true });
-  });
+  // ---- team & access (users, roles, teams, policies, approvals, audit, sessions, two-step sign-in) ----
+  registerAccessRoutes(app, { db, auth, need, me, publicUser, policyOf, clientOf, scope });
 
   const appId = (req: Request) => uuid.parse(req.params.id);
 
@@ -510,7 +576,7 @@ export function createDashboard(deps: DashboardDeps) {
   const existingHashes = async (tenantId: string, id: string) =>
     new Map(((await db.query('SELECT external_id, source_hash FROM scenarios WHERE tenant_id = $1 AND application_id = $2', [tenantId, id])).rows as any[]).map((r) => [r.external_id as string, r.source_hash as string]));
 
-  app.post('/api/apps/:id/import/upload', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+  app.post('/api/apps/:id/import/upload', need(CAN_AUTHOR), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
     const { tenantId, registry } = stores(res);
     const id = appId(req);
     await registry.getApplication(id);
@@ -551,7 +617,7 @@ export function createDashboard(deps: DashboardDeps) {
     });
   });
 
-  app.post('/api/apps/:id/import/preview', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/import/preview', need(CAN_AUTHOR), async (req, res) => {
     const { tenantId } = stores(res);
     const id = appId(req);
     const b = z.object({ token: z.string().max(60), table: z.union([z.number().int().min(0), z.literal('all')]).default(0), mapping: mappingSchema.default({}), options: wizOpts }).parse(req.body ?? {});
@@ -576,7 +642,7 @@ export function createDashboard(deps: DashboardDeps) {
     });
   });
 
-  app.post('/api/apps/:id/import/commit', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/import/commit', need(CAN_AUTHOR), async (req, res) => {
     const { tenantId, scenarioStore } = stores(res);
     const id = appId(req);
     const b = z.object({ token: z.string().max(60), table: z.union([z.number().int().min(0), z.literal('all')]).default(0), mapping: mappingSchema.default({}), options: wizOpts }).parse(req.body ?? {});
@@ -599,7 +665,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   // Suggests a mapping with the AI, from the headers and a few cells (cut short) of the chosen table.
-  app.post('/api/apps/:id/import/ai-map', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/import/ai-map', need(CAN_AUTHOR), async (req, res) => {
     const e = needEngine();
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Auto-detect still works without it.');
     const b = z.object({ token: z.string().max(60), table: z.number().int().min(0).default(0) }).parse(req.body ?? {});
@@ -621,7 +687,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ mapping, model: llm.model, tokens: { input: r.inputTokens, output: r.outputTokens } });
   });
 
-  app.post('/api/import-mappings', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/import-mappings', need(CAN_AUTHOR), async (req, res) => {
     const { tenantId } = stores(res);
     const b = z.object({ name: z.string().trim().min(2).max(60), header: z.array(z.string().max(200)).max(200).default([]), mapping: mappingSchema }).parse(req.body ?? {});
     await db.query(
@@ -630,7 +696,7 @@ export function createDashboard(deps: DashboardDeps) {
       [tenantId, b.name, headerSignature(b.header), JSON.stringify(b.mapping), me(res).email]);
     res.json({ ok: true });
   });
-  app.delete('/api/import-mappings/:mid', need(CAN_APPROVE), async (req, res) => {
+  app.delete('/api/import-mappings/:mid', need(CAN_AUTHOR), async (req, res) => {
     const { tenantId } = stores(res);
     await db.query('DELETE FROM import_mappings WHERE tenant_id = $1 AND id = $2', [tenantId, z.string().uuid().parse(req.params.mid)]);
     res.json({ ok: true });
@@ -652,7 +718,7 @@ export function createDashboard(deps: DashboardDeps) {
     const existing = await stores(res).scenarioStore.list(id);
     return { a, existing, settings: { ...b, appName: a.name, existingTitles: existing.map((s) => s.title) } };
   };
-  app.post('/api/apps/:id/generate/extract', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+  app.post('/api/apps/:id/generate/extract', need(CAN_AUTHOR), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
     await stores(res).registry.getApplication(appId(req));
     const body = req.body as Buffer;
     if (!Buffer.isBuffer(body) || !body.length) throw new AuthError('No file was received.', 400);
@@ -667,7 +733,7 @@ export function createDashboard(deps: DashboardDeps) {
     if (text.length < 20) throw new AuthError('No readable text was found in that file. A scanned PDF has no text; copy the requirements in instead.', 400);
     res.json({ text, chars: text.length, cut: text.length >= 60_000 });
   });
-  app.post('/api/apps/:id/generate/estimate', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/generate/estimate', need(CAN_AUTHOR), async (req, res) => {
     const e = needEngine();
     const b = genSettings.parse(req.body ?? {});
     const { settings } = await genContext(res, appId(req), b);
@@ -684,7 +750,7 @@ export function createDashboard(deps: DashboardDeps) {
       return { ...c, id };
     });
   };
-  app.post('/api/apps/:id/generate', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/generate', need(CAN_AUTHOR), async (req, res) => {
     const e = needEngine();
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
     const id = appId(req);
@@ -717,7 +783,7 @@ export function createDashboard(deps: DashboardDeps) {
     const r = await loadBatch(res, appId(req), String(req.params.bid));
     res.json({ id: r.id, at: new Date(r.created_at).toISOString(), ...r.result, settings: r.settings, model: r.model, tokens: { input: r.input_tokens, output: r.output_tokens }, ms: r.duration_ms, saved: r.saved });
   });
-  app.post('/api/apps/:id/generate/:bid/save', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/generate/:bid/save', need(CAN_AUTHOR), async (req, res) => {
     const { scenarioStore } = stores(res);
     const id = appId(req);
     const batch = await loadBatch(res, id, String(req.params.bid));
@@ -765,7 +831,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.send(Buffer.from(await wb.xlsx.writeBuffer()));
   });
 
-  app.post('/api/apps/:id/import', need(CAN_APPROVE), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
+  app.post('/api/apps/:id/import', need(CAN_AUTHOR), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
     const { tenantId, registry } = stores(res);
     const id = appId(req);
     await registry.getApplication(id);
@@ -851,7 +917,7 @@ export function createDashboard(deps: DashboardDeps) {
   const newCaseId = z.string().trim().toUpperCase().regex(CASE_ID, 'Use an ID like AUTH-01 or TC-FIN-001: capital letters, a dash, then 1 to 3 digits.');
   const wrapExists = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if (e instanceof CaseExistsError) throw new ConflictError(e.message); throw e; } };
 
-  app.post('/api/apps/:id/cases', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/cases', need(CAN_AUTHOR), async (req, res) => {
     const { scenarioStore, registry } = stores(res);
     const id = appId(req);
     await registry.getApplication(id);
@@ -861,7 +927,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.status(201).json({ id: sc.id });
   });
 
-  app.patch('/api/apps/:id/cases/:cid', need(CAN_APPROVE), async (req, res) => {
+  app.patch('/api/apps/:id/cases/:cid', need(CAN_AUTHOR), async (req, res) => {
     const { scenarioStore } = stores(res);
     const id = appId(req);
     const cid = caseId.parse(req.params.cid);
@@ -878,7 +944,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ id: cid, wordingChanged: r.wordingChanged, revision: r.revision ? { id: r.revision.id } : null });
   });
 
-  app.post('/api/apps/:id/cases/:cid/duplicate', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/cases/:cid/duplicate', need(CAN_AUTHOR), async (req, res) => {
     const { scenarioStore } = stores(res);
     const id = appId(req);
     const cid = caseId.parse(req.params.cid);
@@ -892,7 +958,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.status(201).json({ id: sc.id });
   });
 
-  app.post('/api/apps/:id/cases/bulk', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/apps/:id/cases/bulk', need(CAN_AUTHOR), async (req, res) => {
     const { scenarioStore } = stores(res);
     const id = appId(req);
     const b = z.object({
@@ -1146,7 +1212,12 @@ export function createDashboard(deps: DashboardDeps) {
   };
 
   app.get('/api/active', need(), (_req, res) => {
-    res.json({ active: publicActive(me(res).tenantId), maxParallel });
+    const act = publicActive(me(res).tenantId) as any;
+    if (act && scope(res)) {
+      act.queued = (act.queued ?? []).filter((q: any) => visible(res, q.applicationId));
+      if (act.applicationId && !visible(res, act.applicationId)) { res.json({ active: { busy: true, state: act.state, queued: act.queued }, maxParallel }); return; }
+    }
+    res.json({ active: act, maxParallel });
   });
 
   // ---- starting runs: suites, the production safeguard, and one place every start goes through ----
@@ -1157,10 +1228,12 @@ export function createDashboard(deps: DashboardDeps) {
     parallel: z.number().int().min(1).max(8).optional(),
     video: z.boolean().optional(),
   };
-  /** Production runs need a senior role and the application's name typed back. */
+  /** The workspace's environment rules decide who may run where; production also needs the name typed back. */
+  const envAllowed = (res: Response, environment: string) => mayRunIn(policyOf(res), me(res).role, environment);
+  const envRefusal = (a: { name: string; environment: string }) => new AuthError(`${a.name} is a ${a.environment} application. Your role is not allowed to run tests in ${a.environment}; ask an admin to change the environment access policy.`, 403);
   const productionCheck = (res: Response, a: { name: string; environment: string }, typed?: string) => {
+    if (!envAllowed(res, a.environment)) throw envRefusal(a);
     if (a.environment !== 'production') return;
-    if (!CAN_RUN_PROD.includes(me(res).role)) throw new AuthError(`${a.name} is a production application. Only owners, admins and QA leads can run tests against production.`, 403);
     if ((typed ?? '').trim().toLowerCase() !== a.name.trim().toLowerCase()) throw new ProductionConfirmError([a.name]);
   };
   /** The cases with an approved test that a suite names. */
@@ -1220,7 +1293,7 @@ export function createDashboard(deps: DashboardDeps) {
     const cases = b.ids ? (await stores(res).scenarioStore.list(a.id)).filter((c) => b.ids!.map((x) => x.toUpperCase()).includes(c.id.toUpperCase())) : await suiteCases(res, a.id, b.suite);
     res.json({
       count: cases.length, ids: cases.slice(0, 200).map((c) => c.id), environment: a.environment, status: a.status,
-      production: a.environment === 'production', canRunProduction: CAN_RUN_PROD.includes(me(res).role), busy: manager.hasRunFor(me(res).tenantId, a.id),
+      production: a.environment === 'production', canRunProduction: envAllowed(res, 'production'), canRunHere: envAllowed(res, a.environment), busy: manager.hasRunFor(me(res).tenantId, a.id),
     });
   });
 
@@ -1243,7 +1316,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   // ---- Test Runs screen ----
-  const runRows = async (tenantId: string, appFilter: string | null, days: number) => {
+  const runRows = async (tenantId: string, appFilter: string | null, days: number, allowed: string[] | null = null) => {
     const rows = (await db.query(
       `SELECT * FROM (
          SELECT r.id, r.application_id, a.name AS app_name, r.status, r.trigger, r.started_at, r.finished_at, r.created_at,
@@ -1255,9 +1328,9 @@ export function createDashboard(deps: DashboardDeps) {
            LEFT JOIN (SELECT run_id, status, count(*)::int AS n FROM run_results WHERE tenant_id = $1 GROUP BY run_id, status) c ON c.run_id = r.id
           WHERE r.tenant_id = $1
           GROUP BY r.id, a.name, a.environment
-       ) x WHERE created_at >= now() - make_interval(days => $2) AND ($3::uuid IS NULL OR application_id = $3::uuid)
+       ) x WHERE created_at >= now() - make_interval(days => $2) AND ($3::uuid IS NULL OR application_id = $3::uuid) AND ($4::uuid[] IS NULL OR application_id = ANY($4::uuid[]))
        ORDER BY created_at DESC LIMIT 5000`,
-      [tenantId, days, appFilter],
+      [tenantId, days, appFilter, allowed],
     )).rows as any[];
     const bySeq = new Map(rows.map((r) => [r.id as string, Number(r.seq)]));
     return rows.map((r) => {
@@ -1294,9 +1367,9 @@ export function createDashboard(deps: DashboardDeps) {
     if (appF) await stores(res).registry.getApplication(appF);
     const apps = await stores(res).registry.listApplications();
     const appById = new Map(apps.map((a) => [a.id, a]));
-    let rows: (RunRow & { scheduleId?: string; queueId?: string })[] = await runRows(tenantId, appF, q.days);
+    let rows: (RunRow & { scheduleId?: string; queueId?: string })[] = await runRows(tenantId, appF, q.days, scope(res));
     // Waiting in line: not in the database until they start.
-    const queued = manager.queuedFor(tenantId).filter((x) => x.kind === 'run' && (!appF || x.applicationId === appF)).map((x) => ({
+    const queued = manager.queuedFor(tenantId).filter((x) => x.kind === 'run' && (!appF || x.applicationId === appF) && visible(res, x.applicationId)).map((x) => ({
       id: x.id, queueId: x.id, number: 0, code: 'Queued', appId: x.applicationId, appName: x.applicationName, name: x.meta?.name || `${x.applicationName} – ${suiteLabel(x.meta?.suite ?? 'all')}`,
       suite: x.meta?.suite ?? 'all', suiteLabel: suiteLabel(x.meta?.suite ?? 'all'), environment: appById.get(x.applicationId)?.environment ?? '',
       total: x.total, passed: 0, failed: 0, blocked: 0, notRun: 0, status: 'queued', result: 'in_progress', startedAt: x.queuedAt, seconds: null,
@@ -1359,7 +1432,7 @@ export function createDashboard(deps: DashboardDeps) {
       kpi, counts: Object.fromEntries(Object.entries(tabs).map(([k, v]) => [k, v.length])),
       total: list.length, page: q.page, size: q.size, rows: list.slice((q.page - 1) * q.size, q.page * q.size),
       lastRun: last && { id: last.id, code: last.code, name: last.name, passed: last.passed, failed: last.failed, blocked: last.blocked, notRun: last.notRun, total: last.total, startedAt: last.startedAt },
-      trend, canRunProduction: CAN_RUN_PROD.includes(me(res).role), maxParallel,
+      trend, canRunProduction: envAllowed(res, 'production'), maxParallel,
     });
   });
 
@@ -1372,14 +1445,15 @@ export function createDashboard(deps: DashboardDeps) {
               ARRAY(SELECT scenario_external_id FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review') ORDER BY scenario_external_id) AS ids
          FROM runs r WHERE r.tenant_id = $1 AND r.id = ANY($2::uuid[]) ORDER BY r.created_at DESC`,
       [tenantId, b.runIds])).rows as { id: string; application_id: string; seq: number; ids: string[] }[];
+    for (let i = src.length - 1; i >= 0; i--) if (!visible(res, src[i]!.application_id)) src.splice(i, 1);
     if (!src.length) throw new NotFoundError('Those runs were not found.');
     const byApp = new Map<string, typeof src>();
     for (const r of src) byApp.set(r.application_id, [...(byApp.get(r.application_id) ?? []), r]);
     const apps = new Map<string, Awaited<ReturnType<typeof registry.getApplication>>>();
     for (const id of byApp.keys()) apps.set(id, await registry.getApplication(id));
     // Check production before starting anything, so a re-run never half-starts.
+    for (const a of apps.values()) if (!envAllowed(res, a.environment)) throw envRefusal(a);
     const prod = [...apps.values()].filter((a) => a.environment === 'production');
-    if (prod.length && !CAN_RUN_PROD.includes(me(res).role)) throw new AuthError(`${prod.map((a) => a.name).join(', ')} ${prod.length === 1 ? 'is a production application' : 'are production applications'}. Only owners, admins and QA leads can run tests against production.`, 403);
     const unconfirmed = prod.filter((a) => (b.confirmProduction[a.id] ?? '').trim().toLowerCase() !== a.name.trim().toLowerCase());
     if (unconfirmed.length) throw new ProductionConfirmError(unconfirmed.map((a) => a.name), unconfirmed.map((a) => a.id));
     const started: { application: string; cases: number; from: string[] }[] = [];
@@ -1589,14 +1663,14 @@ export function createDashboard(deps: DashboardDeps) {
     if (!s) throw new NotFoundError('There is no recording. Start one.');
     return s;
   };
-  app.get('/api/recorder', need(CAN_APPROVE), async (_req, res) => {
+  app.get('/api/recorder', need(CAN_AUTHOR), async (_req, res) => {
     const e = deps.engine;
     res.json({
       available: Boolean(live), browsers: live ? availableBrowsers() : [], aiConfigured: Boolean(e?.aiConfigured), model: e?.model ?? null,
       session: live ? recView(live.get(me(res).tenantId, me(res).userId)) : null,
     });
   });
-  app.post('/api/recorder/start', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/recorder/start', need(CAN_AUTHOR), async (req, res) => {
     const l = needLive();
     const { tenantId, registry } = stores(res);
     const b = z.object({
@@ -1618,10 +1692,10 @@ export function createDashboard(deps: DashboardDeps) {
     const s = await recWrap(() => l.start({ tenantId, userId: me(res).userId, appId: a.id, appName: a.name, baseUrl: a.baseUrl, url, browser: b.browser, mode: b.mode, options: b.options, login })) as LiveSession;
     res.status(201).json({ session: recView(s) });
   });
-  app.get('/api/recorder/state', need(CAN_APPROVE), async (_req, res) => {
+  app.get('/api/recorder/state', need(CAN_AUTHOR), async (_req, res) => {
     res.json({ session: recView(mySession(res)) });
   });
-  app.get('/api/recorder/frame', need(CAN_APPROVE), async (req, res) => {
+  app.get('/api/recorder/frame', need(CAN_AUTHOR), async (req, res) => {
     const s = mySession(res);
     const after = Number(req.query.after ?? -1);
     if (!s.frame || s.frameSeq === after) { res.status(204).end(); return; }
@@ -1636,13 +1710,13 @@ export function createDashboard(deps: DashboardDeps) {
     z.object({ t: z.literal('goto'), url: z.string().min(1).max(2000) }),
     z.object({ t: z.literal('back') }), z.object({ t: z.literal('reload') }),
   ]);
-  app.post('/api/recorder/input', need(CAN_APPROVE), async (req, res) => {
+  app.post('/api/recorder/input', need(CAN_AUTHOR), async (req, res) => {
     const s = mySession(res);
     const a = action.parse(req.body ?? {});
     await recWrap(() => s.act(a as never));
     res.json({ ok: true, steps: s.steps.length });
   });
-  app.post('/api/recorder/:verb', need(CAN_APPROVE), async (req, res, next) => {
+  app.post('/api/recorder/:verb', need(CAN_AUTHOR), async (req, res, next) => {
     const verb = String(req.params.verb);
     if (!['pause', 'resume', 'restart', 'stop', 'discard', 'screenshot', 'steps', 'insights', 'save'].includes(verb)) { next(); return; }
     const { tenantId } = stores(res);
@@ -1706,7 +1780,7 @@ export function createDashboard(deps: DashboardDeps) {
     }
     res.json({ session: recView(s) });
   });
-  app.get('/api/recorder/shots/:n', need(CAN_APPROVE), async (req, res) => {
+  app.get('/api/recorder/shots/:n', need(CAN_AUTHOR), async (req, res) => {
     const s = mySession(res);
     const shot = s.shots.find((x) => x.n === Number(req.params.n));
     if (!shot) throw new NotFoundError('No such screenshot.');
@@ -1894,7 +1968,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   // ---- overview: results over time, and the latest runs across every application ----
-  const recentRuns = async (tenantId: string, limit: number) => {
+  const recentRuns = async (tenantId: string, limit: number, allowed: string[] | null = null) => {
     const rows = (
       await db.query(
         `SELECT * FROM (
@@ -1904,10 +1978,10 @@ export function createDashboard(deps: DashboardDeps) {
              FROM runs r
              JOIN applications a ON a.id = r.application_id
              LEFT JOIN (SELECT run_id, status, count(*)::int AS n FROM run_results GROUP BY run_id, status) c ON c.run_id = r.id
-            WHERE r.tenant_id = $1
+            WHERE r.tenant_id = $1 AND ($3::uuid[] IS NULL OR r.application_id = ANY($3::uuid[]))
             GROUP BY r.id, a.name
          ) x ORDER BY created_at DESC LIMIT $2`,
-        [tenantId, limit],
+        [tenantId, limit, allowed],
       )
     ).rows as any[];
     return rows.map((r) => ({
@@ -1920,7 +1994,7 @@ export function createDashboard(deps: DashboardDeps) {
 
   app.get('/api/runs', need(), async (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
-    res.json({ runs: await recentRuns(me(res).tenantId, limit) });
+    res.json({ runs: await recentRuns(me(res).tenantId, limit, scope(res)) });
   });
 
   app.get('/api/overview', need(), async (req, res) => {
@@ -1932,12 +2006,12 @@ export function createDashboard(deps: DashboardDeps) {
       await db.query(
         `SELECT to_char(date_trunc('day', (rr.created_at AT TIME ZONE 'UTC') + make_interval(mins => $3)), 'YYYY-MM-DD') AS day,
                 rr.status, count(*)::int AS n
-           FROM run_results rr
-          WHERE rr.tenant_id = $1 AND rr.status IN ('pass','fail','blocked')
+           FROM run_results rr JOIN runs ru ON ru.id = rr.run_id
+          WHERE rr.tenant_id = $1 AND rr.status IN ('pass','fail','blocked') AND ($4::uuid[] IS NULL OR ru.application_id = ANY($4::uuid[]))
             AND (rr.created_at AT TIME ZONE 'UTC') + make_interval(mins => $3)
                 >= date_trunc('day', (now() AT TIME ZONE 'UTC') + make_interval(mins => $3)) - make_interval(days => $2 - 1)
           GROUP BY 1, 2`,
-        [tenantId, days, offset],
+        [tenantId, days, offset, scope(res)],
       )
     ).rows as { day: string; status: string; n: number }[];
     const byDay = new Map<string, { pass: number; fail: number }>();
@@ -1958,22 +2032,22 @@ export function createDashboard(deps: DashboardDeps) {
     const sum = (
       await db.query(
         `SELECT
-           (SELECT count(*)::int FROM runs WHERE tenant_id = $1 AND created_at >= ${since}) AS runs,
-           (SELECT count(*)::int FROM applications WHERE tenant_id = $1 AND created_at >= ${since}) AS new_apps,
-           (SELECT count(*)::int FROM scenarios WHERE tenant_id = $1 AND created_at >= ${since}) AS new_cases`,
-        [tenantId, days],
+           (SELECT count(*)::int FROM runs WHERE tenant_id = $1 AND created_at >= ${since} AND ($3::uuid[] IS NULL OR application_id = ANY($3::uuid[]))) AS runs,
+           (SELECT count(*)::int FROM applications WHERE tenant_id = $1 AND created_at >= ${since} AND ($3::uuid[] IS NULL OR id = ANY($3::uuid[]))) AS new_apps,
+           (SELECT count(*)::int FROM scenarios WHERE tenant_id = $1 AND created_at >= ${since} AND ($3::uuid[] IS NULL OR application_id = ANY($3::uuid[]))) AS new_cases`,
+        [tenantId, days, scope(res)],
       )
     ).rows[0] as any;
     const res2 = (
       await db.query(
-        `SELECT status, count(*)::int AS n FROM run_results WHERE tenant_id = $1 AND created_at >= (now() - make_interval(days => $2)) GROUP BY status`,
-        [tenantId, days],
+        `SELECT rr.status, count(*)::int AS n FROM run_results rr JOIN runs ru ON ru.id = rr.run_id WHERE rr.tenant_id = $1 AND rr.created_at >= (now() - make_interval(days => $2)) AND ($3::uuid[] IS NULL OR ru.application_id = ANY($3::uuid[])) GROUP BY rr.status`,
+        [tenantId, days, scope(res)],
       )
     ).rows as { status: string; n: number }[];
     const results: Record<string, number> = { pass: 0, fail: 0, blocked: 0, needs_review: 0, not_run: 0 };
     for (const r of res2) results[r.status] = r.n;
     res.json({
-      days, trend, recent: await recentRuns(tenantId, 6),
+      days, trend, recent: await recentRuns(tenantId, 6, scope(res)),
       summary: { runs: sum.runs, newApps: sum.new_apps, newCases: sum.new_cases, results },
     });
   });
@@ -2145,7 +2219,7 @@ export function createDashboard(deps: DashboardDeps) {
               (SELECT count(*) FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review'))::int AS fails,
               (SELECT count(*) FROM run_results rr WHERE rr.run_id = r.id)::int AS total
          FROM runs r JOIN applications a ON a.id = r.application_id WHERE r.tenant_id = $1) x
-        WHERE ($2::uuid IS NULL OR application_id = $2::uuid) AND status IN ('completed','cancelled','failed') ORDER BY created_at DESC LIMIT 40`, [tenantId, appF])).rows as any[];
+        WHERE ($2::uuid IS NULL OR application_id = $2::uuid) AND ($3::uuid[] IS NULL OR application_id = ANY($3::uuid[])) AND status IN ('completed','cancelled','failed') ORDER BY created_at DESC LIMIT 40`, [tenantId, appF, scope(res)])).rows as any[];
     const pick = (q.run && runs.find((r) => r.id === q.run)) || runs.find((r) => r.fails > 0) || runs[0];
     const runOpts = runs.map((r) => ({ id: r.id, code: code4(r.seq), name: r.name || r.app_name, appName: r.app_name, at: r.started_at ?? r.created_at, fails: r.fails, total: r.total }));
     if (!pick) { res.json({ runs: runOpts, run: null }); return; }
@@ -2257,7 +2331,7 @@ export function createDashboard(deps: DashboardDeps) {
         rerun: after ? { status: after.status, runId: after.run_id, runCode: codes.get(after.run_id) ?? '' } : null,
         notified: notified ? { to: notified.detail?.audiences ?? [], by: notified.created_by, at: notified.created_at } : null,
       },
-      team: { qa: team.filter((t) => ['qa_lead', 'tester'].includes(t.role)).reduce((n, t) => n + t.n, 0), admins: team.filter((t) => ['owner', 'admin'].includes(t.role)).reduce((n, t) => n + t.n, 0),
+      team: { qa: team.filter((t) => ['qa_manager', 'qa_lead', 'qa_engineer', 'tester'].includes(t.role)).reduce((n, t) => n + t.n, 0), admins: team.filter((t) => ['owner', 'admin'].includes(t.role)).reduce((n, t) => n + t.n, 0),
         alerts: alerts.emails.length, webhook: Boolean(alerts.webhookUrl), mail: Boolean(deps.alerter) },
     });
   });
@@ -2269,7 +2343,7 @@ export function createDashboard(deps: DashboardDeps) {
     const b = z.object({ audiences: z.array(z.enum(['qa', 'admins', 'alerts'])).min(1).max(3), note: z.string().trim().max(1000).default('') }).parse(req.body ?? {});
     const x = await resultRow(res, uuid.parse(req.params.rid));
     const [me0] = await failedResults(tenantId, 'rr.id = $2', [x.id]);
-    const roles = [...(b.audiences.includes('qa') ? ['qa_lead', 'tester'] : []), ...(b.audiences.includes('admins') ? ['owner', 'admin'] : [])];
+    const roles = [...(b.audiences.includes('qa') ? ['qa_manager', 'qa_lead', 'qa_engineer', 'tester'] : []), ...(b.audiences.includes('admins') ? ['owner', 'admin'] : [])];
     const emails = roles.length ? ((await db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role = ANY($2::text[])`, [tenantId, roles])).rows as any[]).map((r) => r.email as string) : [];
     const alerts = await new AlertStore(db, tenantId).get();
     if (b.audiences.includes('alerts')) emails.push(...alerts.emails);
@@ -2297,7 +2371,7 @@ export function createDashboard(deps: DashboardDeps) {
     const { tenantId, registry } = stores(res);
     const q = z.object({ app: uuid.optional().or(z.literal('')), days: z.coerce.number().int().min(7).max(90).default(30), offset: z.coerce.number().int().min(-840).max(840).default(0) }).parse(req.query);
     if (q.app) await registry.getApplication(q.app);
-    const rows = await failedResults(tenantId, `($2::uuid IS NULL OR r.application_id = $2::uuid) AND rr.created_at >= now() - make_interval(days => $3)`, [q.app || null, q.days]);
+    const rows = await failedResults(tenantId, `($2::uuid IS NULL OR r.application_id = $2::uuid) AND rr.created_at >= now() - make_interval(days => $3) AND ($4::uuid[] IS NULL OR r.application_id = ANY($4::uuid[]))`, [q.app || null, q.days, scope(res)]);
     const codes = await runCodes(tenantId);
     const dayOf = (d: Date) => new Date(d.getTime() + q.offset * 60_000).toISOString().slice(0, 10);
     const today = new Date(Date.now() + q.offset * 60_000);
@@ -2341,7 +2415,7 @@ export function createDashboard(deps: DashboardDeps) {
       to = new Date(Date.parse(q.to + 'T00:00:00Z') + 86_400_000 - q.offset * 60_000);
       if (!(to > from) || to.getTime() - from.getTime() > 366 * 86_400_000) throw new ConflictError('Choose a period of at most one year, ending after it starts.');
     } else { to = new Date(); from = new Date(to.getTime() - (q.days ?? 30) * 86_400_000); }
-    return { app: q.app || null, suite: q.suite || null, environment: q.env || null, person: q.person || null, release: q.release || null, from, to, offset: q.offset, days: Math.round((to.getTime() - from.getTime()) / 86_400_000) };
+    return { app: q.app || null, apps: scope(res), suite: q.suite || null, environment: q.env || null, person: q.person || null, release: q.release || null, from, to, offset: q.offset, days: Math.round((to.getTime() - from.getTime()) / 86_400_000) };
   };
   const scopeLabel = async (res: Response, f: ReportFilters) => {
     const parts = [f.app ? (await stores(res).registry.getApplication(f.app)).name : 'All applications'];
@@ -2396,6 +2470,7 @@ export function createDashboard(deps: DashboardDeps) {
     nextSendAt: r.next_send_at, lastSentAt: r.last_sent_at, lastError: r.last_error, createdBy: r.created_by, createdAt: r.created_at });
   const checkSaved = async (res: Response, b: SavedReportInput) => {
     if (b.filters.app) await stores(res).registry.getApplication(b.filters.app);
+    else if (scope(res)) throw new ConflictError('Choose an application: you can only see some applications, so a saved report must name one of them.');
     if (b.schedule?.recipients.length) {
       const ok = await allowedRecipients(db, me(res).tenantId);
       const bad = b.schedule.recipients.filter((x) => !ok.has(x.toLowerCase()));

@@ -24,8 +24,8 @@ declare module 'express-serve-static-core' {
 
 /** What each role may do. Viewers read; testers also start runs; leads manage apps; owners and admins manage secrets. */
 const can = {
-  read: ['owner', 'admin', 'qa_lead', 'tester', 'viewer'],
-  manageApps: ['owner', 'admin', 'qa_lead'],
+  read: ['owner', 'admin', 'qa_manager', 'qa_lead', 'qa_engineer', 'tester', 'viewer'],
+  manageApps: ['owner', 'admin', 'qa_manager', 'qa_lead'],
   manageSecrets: ['owner', 'admin'],
 } as const satisfies Record<string, readonly Role[]>;
 
