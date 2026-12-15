@@ -18,7 +18,7 @@ import { parseDocument } from '../docs/index.js';
 import { isPrivateTarget } from './targets.js';
 import type { RunOutcome } from '../run/pipeline.js';
 import { selectScenarios } from '../run/pipeline.js';
-import { Alerter, AlertStore } from '../run/alerts.js';
+import { Alerter, AlertStore, hint, normaliseEvents } from '../run/alerts.js';
 import { countPages, priceFor, planCompile, runCompileJob, runExploreJob, runRecordJob, runRepairJob, PendingRecordings, type Engine } from '../run/jobs.js';
 import { RepairStore } from '../compiler/repair.js';
 import { DbVisualStore, VISUAL_NAME } from '../runner/visual.js';
@@ -45,6 +45,11 @@ import { CAN_APPROVE, CAN_AUTHOR, CAN_MANAGE, CAN_RUN, CAN_TEAMS } from '../acce
 import { allowedApps, loadPolicy, mayRunIn, mfaRequiredFor, type Policy } from '../access/policy.js';
 import { audit } from '../access/audit.js';
 import { registerAccessRoutes } from './access.js';
+import { registerSettingsRoutes } from './settings.js';
+import { getSection } from '../settings/store.js';
+import { cleanCustomValues, EDITORS } from '../settings/schema.js';
+import { EnvironmentStore } from '../settings/environments.js';
+import { BROWSER_LABEL, DEVICE_LABEL } from '../runner/stealth.js';
 import { aiInsights, basicInsights } from '../recorder/insights.js';
 
 export type { StartRun } from '../run/manager.js';
@@ -411,7 +416,13 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   // ---- team & access (users, roles, teams, policies, approvals, audit, sessions, two-step sign-in) ----
-  registerAccessRoutes(app, { db, auth, need, me, publicUser, policyOf, clientOf, scope });
+  registerAccessRoutes(app, { db, auth, need, me, publicUser, policyOf, clientOf, scope, notifyApproval: (tenantId: string, summary: string, by: string) => notifyApprovers(tenantId, ['owner', 'admin'], 'Deemona QA: a change waits for your approval', [`${by} asked for: ${summary}.`, 'Approve or reject it in Team & Access > Approval Workflows.']) });
+  /** Emails the people who can approve, when approval notifications are on. */
+  const notifyApprovers = async (tenantId: string, roles: Role[], subject: string, lines: string[]) => {
+    if (!deps.alerter) return;
+    const to = ((await db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role = ANY($2::text[]) AND disabled_at IS NULL AND password_hash IS NOT NULL`, [tenantId, roles])).rows as any[]).map((r) => r.email as string);
+    await deps.alerter.event(tenantId, 'approval', subject, lines, to);
+  };
 
   const appId = (req: Request) => uuid.parse(req.params.id);
 
@@ -666,7 +677,7 @@ export function createDashboard(deps: DashboardDeps) {
 
   // Suggests a mapping with the AI, from the headers and a few cells (cut short) of the chosen table.
   app.post('/api/apps/:id/import/ai-map', need(CAN_AUTHOR), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'mapping', req);
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Auto-detect still works without it.');
     const b = z.object({ token: z.string().max(60), table: z.number().int().min(0).default(0) }).parse(req.body ?? {});
     const u = getUpload(res, appId(req), b.token);
@@ -716,7 +727,8 @@ export function createDashboard(deps: DashboardDeps) {
   const genContext = async (res: Response, id: string, b: z.infer<typeof genSettings>) => {
     const a = await stores(res).registry.getApplication(id);
     const existing = await stores(res).scenarioStore.list(id);
-    return { a, existing, settings: { ...b, appName: a.name, existingTitles: existing.map((s) => s.title) } };
+    const ai = await getSection(db, me(res).tenantId, 'ai');
+    return { a, existing, settings: { ...b, appName: a.name, existingTitles: existing.map((s) => s.title), maxCases: ai.maxCasesPerRequest, orgPrompt: ai.useOrgPrompt ? ai.orgPrompt : undefined } };
   };
   app.post('/api/apps/:id/generate/extract', need(CAN_AUTHOR), express.raw({ type: 'application/octet-stream', limit: MAX_DOC_BYTES }), async (req, res) => {
     await stores(res).registry.getApplication(appId(req));
@@ -734,7 +746,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ text, chars: text.length, cut: text.length >= 60_000 });
   });
   app.post('/api/apps/:id/generate/estimate', need(CAN_AUTHOR), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'generation', req);
     const b = genSettings.parse(req.body ?? {});
     const { settings } = await genContext(res, appId(req), b);
     res.json({ estimate: estimateGenerate(settings, e.model), aiConfigured: e.aiConfigured, model: e.model });
@@ -751,7 +763,7 @@ export function createDashboard(deps: DashboardDeps) {
     });
   };
   app.post('/api/apps/:id/generate', need(CAN_AUTHOR), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'generation', req);
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
     const id = appId(req);
     const b = genSettings.extend({ confirm: z.literal(true) }).parse(req.body ?? {});
@@ -914,6 +926,10 @@ export function createDashboard(deps: DashboardDeps) {
     testType: z.enum(TEST_TYPES).default('functional'),
     tags: tagList.default([]),
   });
+  const customValues = async (res: Response, values: Record<string, unknown>, partial: boolean) => {
+    const { fields } = await getSection(db, me(res).tenantId, 'customFields');
+    try { return cleanCustomValues(fields, values, partial); } catch (e) { throw new AuthError(e instanceof Error ? e.message : String(e), 400); }
+  };
   const newCaseId = z.string().trim().toUpperCase().regex(CASE_ID, 'Use an ID like AUTH-01 or TC-FIN-001: capital letters, a dash, then 1 to 3 digits.');
   const wrapExists = async <T>(f: () => Promise<T>) => { try { return await f(); } catch (e) { if (e instanceof CaseExistsError) throw new ConflictError(e.message); throw e; } };
 
@@ -921,9 +937,15 @@ export function createDashboard(deps: DashboardDeps) {
     const { scenarioStore, registry } = stores(res);
     const id = appId(req);
     await registry.getApplication(id);
-    const b = caseFields.extend({ id: newCaseId }).parse(req.body ?? {});
+    const b = caseFields.extend({ id: newCaseId, custom: z.record(z.string(), z.unknown()).optional() }).parse(req.body ?? {});
     if (!b.stepRows?.length && b.steps.length < 5) throw new AuthError('Write the steps.', 400);
+    const custom = await customValues(res, b.custom ?? {}, false);
+    // Priority and type the person did not choose come from Settings > Project & Test Settings.
+    const proj = await getSection(db, me(res).tenantId, 'project');
+    if (!(req.body ?? {}).priority) b.priority = proj.defaultPriority;
+    if (!(req.body ?? {}).testType) b.testType = proj.defaultType;
     const sc = await wrapExists(() => scenarioStore.create(id, b.id, b, me(res).email));
+    if (Object.keys(custom).length) await db.query(`UPDATE scenarios SET custom = $4 WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [me(res).tenantId, id, sc.id, JSON.stringify(custom)]);
     res.status(201).json({ id: sc.id });
   });
 
@@ -936,11 +958,19 @@ export function createDashboard(deps: DashboardDeps) {
     const b = z.object({
       title: z.string().trim().min(3).max(120), section: z.string().trim().max(80), steps: z.string().trim().min(5).max(6000),
       expected: z.string().trim().min(3).max(3000), priority: z.enum(PRIORITIES), testType: z.enum(TEST_TYPES), tags: tagList,
-      stepRows: stepRowsSchema,
+      stepRows: stepRowsSchema, custom: z.record(z.string(), z.unknown()),
     }).partial().parse(req.body ?? {});
+    // Custom fields describe the case; they are not part of what the test checks, so they change at once.
+    if (b.custom) {
+      const cur = ((await db.query(`SELECT custom FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [me(res).tenantId, id, cid])).rows[0] as any)?.custom ?? {};
+      const next = { ...cur, ...(await customValues(res, b.custom, true)) };
+      await db.query(`UPDATE scenarios SET custom = $4 WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [me(res).tenantId, id, cid, JSON.stringify(next)]);
+    }
+    const { custom: _c, ...wording } = b;
+    if (!Object.keys(wording).length) { res.json({ id: cid, wordingChanged: false, revision: null }); return; }
     // An approved case keeps its approved wording and test; a change to the wording waits for approval.
     const approved = (await stores(res).compiledStore.currentFor(id)).get(cid)?.status === 'approved';
-    const r = await scenarioStore.update(id, cid, b, me(res).email, { protectApproved: approved });
+    const r = await scenarioStore.update(id, cid, wording, me(res).email, { protectApproved: approved });
     res.json({ id: cid, wordingChanged: r.wordingChanged, revision: r.revision ? { id: r.revision.id } : null });
   });
 
@@ -1068,6 +1098,8 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({
       id: scenario.id, section: scenario.section, title: scenario.title, steps: scenario.steps, expected: scenario.expected, stepRows: scenario.stepRows ?? null,
       priority: scenario.priority, testType: scenario.testType, tags: scenario.tags, origin: scenario.origin,
+      custom: ((await db.query(`SELECT custom FROM scenarios WHERE tenant_id = $1 AND application_id = $2 AND external_id = $3`, [tenantId, id, cid])).rows[0] as any)?.custom ?? {},
+      customFields: (await getSection(db, tenantId, 'customFields')).fields,
       createdAt: scenario.createdAt, updatedAt: scenario.updatedAt,
       createdBy: firstVersion?.changed_by || (scenario.origin === 'import' ? 'Imported from a document' : ''),
       application: { id: a.id, name: a.name, environment: a.environment, status: a.status },
@@ -1095,6 +1127,10 @@ export function createDashboard(deps: DashboardDeps) {
     if (b.decision === 'approve') {
       const r = await scenarioStore.pendingRevision(id, cid);
       if (!r || r.id !== b.revisionId) throw new ConflictError('This change was already decided or replaced. Reload the case.');
+      if ((await getSection(db, tenantId, 'workflow')).fourEyes) {
+        const who = (await db.query(`SELECT proposed_by FROM case_revisions WHERE tenant_id = $1 AND id = $2`, [tenantId, r.id])).rows[0] as any;
+        if (who?.proposed_by?.toLowerCase() === by.toLowerCase()) throw new AuthError('You proposed this change, so someone else must approve it (Settings > Workflow & Approvals).', 403);
+      }
       const t = (await db.query(`SELECT status FROM compiled_tests WHERE tenant_id = $1 AND application_id = $2 AND scenario_external_id = $3 AND source_hash = $4`, [tenantId, id, cid, r.sourceHash])).rows[0] as any;
       if (!t) throw new ConflictError('The new test for this change has not been written yet. Write it with AI first, or approve the change without a test.');
     }
@@ -1189,9 +1225,25 @@ export function createDashboard(deps: DashboardDeps) {
     const id = appId(req);
     await registry.getApplication(id);
     const body = z.object({ ids: idList, status: z.enum(['approved', 'rejected']) }).parse(req.body);
-    const changed = await compiledStore.setStatus(id, body.ids, body.status, 'dashboard');
-    res.json({ changed });
+    let ids = body.ids, skipped: string[] = [];
+    if (body.status === 'approved' && (await getSection(db, me(res).tenantId, 'workflow')).fourEyes) {
+      const mine = await authoredBy(me(res).tenantId, id, body.ids, me(res).email);
+      skipped = body.ids.filter((x) => mine.has(x.toUpperCase()));
+      ids = body.ids.filter((x) => !mine.has(x.toUpperCase()));
+      if (!ids.length) throw new AuthError('You wrote or changed these cases, so someone else must approve their tests (Settings > Workflow & Approvals).', 403);
+    }
+    const changed = await compiledStore.setStatus(id, ids, body.status, me(res).email);
+    res.json({ changed, skipped, ...(skipped.length ? { note: `${skipped.length} case(s) you wrote or changed were left for someone else to approve.` } : {}) });
   });
+
+  /** Cases this person wrote or changed (for the "someone else approves" rule). Upper-case ids. */
+  const authoredBy = async (tenantId: string, applicationId: string, ids: string[], email: string): Promise<Set<string>> => {
+    const { rows } = await db.query(
+      `SELECT DISTINCT upper(external_id) AS id FROM scenario_versions WHERE tenant_id = $1 AND application_id = $2 AND upper(external_id) = ANY($3::text[]) AND lower(changed_by) = lower($4)
+       UNION SELECT DISTINCT upper(external_id) FROM case_revisions WHERE tenant_id = $1 AND application_id = $2 AND upper(external_id) = ANY($3::text[]) AND lower(proposed_by) = lower($4)`,
+      [tenantId, applicationId, ids.map((x) => x.toUpperCase()), email]);
+    return new Set(rows.map((r: any) => r.id as string));
+  };
 
   // ---- runs ----
   /** The run in progress, in full for its own workspace; others only learn that the runner is busy. */
@@ -1227,6 +1279,9 @@ export function createDashboard(deps: DashboardDeps) {
     confirmProduction: z.string().max(200).optional(),
     parallel: z.number().int().min(1).max(8).optional(),
     video: z.boolean().optional(),
+    environmentId: uuid.optional(),
+    browser: z.enum(['chromium', 'firefox', 'webkit']).optional(),
+    device: z.enum(['desktop', 'android', 'ios']).optional(),
   };
   /** The workspace's environment rules decide who may run where; production also needs the name typed back. */
   const envAllowed = (res: Response, environment: string) => mayRunIn(policyOf(res), me(res).role, environment);
@@ -1252,10 +1307,24 @@ export function createDashboard(deps: DashboardDeps) {
   };
   const launch = async (res: Response, a: Awaited<ReturnType<TenantRegistry['getApplication']>>, o: {
     ids?: string[]; sections?: string[]; suite?: string; name?: string; parallel?: number; headless?: boolean; rerunOf?: string; confirmProduction?: string; video?: boolean;
+    environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios';
   }) => {
     const { tenantId, scenarioStore } = stores(res);
     if (a.status !== 'active') throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
-    productionCheck(res, a, o.confirmProduction);
+    // Another environment of the application: its own address and kind, and its own permission check.
+    let env: Awaited<ReturnType<EnvironmentStore['get']>> | null = null;
+    if (o.environmentId) {
+      env = await new EnvironmentStore(db, tenantId).get(o.environmentId);
+      if (env.applicationId !== a.id) throw new NotFoundError('That environment belongs to another application.');
+      if (env.status !== 'active') throw new ConflictError(`The ${env.name} environment of ${a.name} is inactive. Mark it active in Settings > Environments first.`);
+      if (env.primary) env = null;
+    }
+    const target = env ? { ...a, environment: env.kind } : a;
+    productionCheck(res, target, o.confirmProduction);
+    const ex = await getSection(db, tenantId, 'execution');
+    if (o.browser && !ex.browsers.includes(o.browser)) throw new ConflictError(`${BROWSER_LABEL[o.browser]} is not one of the browsers this workspace allows (Settings > Test Execution).`);
+    if (o.device && !ex.devices.includes(o.device)) throw new ConflictError(`${DEVICE_LABEL[o.device]} is not one of the devices this workspace allows (Settings > Test Execution).`);
+    if ((o.browser ?? ex.defaultBrowser) === 'firefox' && (o.device ?? ex.defaultDevice) !== 'desktop') throw new ConflictError('Firefox cannot emulate phones. Choose Chrome or Safari (WebKit) for mobile runs.');
     if (manager.hasRunFor(tenantId, a.id)) throw new ConflictError(`A run of ${a.name} is already in progress or waiting. Wait for it or cancel it.`);
     let ids = o.ids;
     if (!ids && o.suite && o.suite !== 'custom' && o.suite !== 'rerun') {
@@ -1269,7 +1338,11 @@ export function createDashboard(deps: DashboardDeps) {
     try {
       const run = manager.enqueue({
         tenantId, applicationId: a.id, applicationName: a.name, total: selected.length, ids, sections: o.sections, headless: o.headless ?? false, workers,
-        meta: { name: o.name || `${a.name} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf, plan: { ids, sections: o.sections, parallel: workers, ...(o.video ? { video: true } : {}) } },
+        meta: {
+          name: o.name || `${a.name}${env ? ` (${env.name})` : ''} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf,
+          environment: env?.kind,
+          plan: { ids, sections: o.sections, parallel: workers, ...(o.video ? { video: true } : {}), ...(env ? { environmentId: env.id } : {}), ...(o.browser ? { browser: o.browser } : {}), ...(o.device ? { device: o.device } : {}) },
+        },
       });
       return { started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers, application: a.name };
     } catch (e) {
@@ -1291,7 +1364,10 @@ export function createDashboard(deps: DashboardDeps) {
     const a = await registry.getApplication(appId(req));
     const b = z.object({ suite: z.string().max(80).default('all'), ids: idList.optional() }).parse(req.body ?? {});
     const cases = b.ids ? (await stores(res).scenarioStore.list(a.id)).filter((c) => b.ids!.map((x) => x.toUpperCase()).includes(c.id.toUpperCase())) : await suiteCases(res, a.id, b.suite);
+    const ex = await getSection(db, me(res).tenantId, 'execution');
+    const envs = (await new EnvironmentStore(db, me(res).tenantId).forApp(a.id)).map((e) => ({ id: e.id, name: e.name, kind: e.kind, baseUrl: e.baseUrl, status: e.status, primary: e.primary, canRun: envAllowed(res, e.kind) }));
     res.json({
+      environments: envs, execution: { browsers: ex.browsers, defaultBrowser: ex.defaultBrowser, devices: ex.devices, defaultDevice: ex.defaultDevice, parallel: ex.parallel, video: ex.video },
       count: cases.length, ids: cases.slice(0, 200).map((c) => c.id), environment: a.environment, status: a.status,
       production: a.environment === 'production', canRunProduction: envAllowed(res, 'production'), canRunHere: envAllowed(res, a.environment), busy: manager.hasRunFor(me(res).tenantId, a.id),
     });
@@ -1441,10 +1517,10 @@ export function createDashboard(deps: DashboardDeps) {
     const { tenantId, registry, scenarioStore } = stores(res);
     const b = z.object({ runIds: z.array(uuid).min(1).max(25), cases: idList.optional(), confirmProduction: z.record(z.string(), z.string().max(200)).default({}) }).parse(req.body ?? {});
     const src = (await db.query(
-      `SELECT r.id, r.application_id, r.created_at, (SELECT count(*) FROM runs r2 WHERE r2.tenant_id = $1 AND (r2.created_at, r2.id) <= (r.created_at, r.id))::int AS seq,
+      `SELECT r.id, r.application_id, r.created_at, r.plan, (SELECT count(*) FROM runs r2 WHERE r2.tenant_id = $1 AND (r2.created_at, r2.id) <= (r.created_at, r.id))::int AS seq,
               ARRAY(SELECT scenario_external_id FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review') ORDER BY scenario_external_id) AS ids
          FROM runs r WHERE r.tenant_id = $1 AND r.id = ANY($2::uuid[]) ORDER BY r.created_at DESC`,
-      [tenantId, b.runIds])).rows as { id: string; application_id: string; seq: number; ids: string[] }[];
+      [tenantId, b.runIds])).rows as { id: string; application_id: string; seq: number; ids: string[]; plan: any }[];
     for (let i = src.length - 1; i >= 0; i--) if (!visible(res, src[i]!.application_id)) src.splice(i, 1);
     if (!src.length) throw new NotFoundError('Those runs were not found.');
     const byApp = new Map<string, typeof src>();
@@ -1466,7 +1542,7 @@ export function createDashboard(deps: DashboardDeps) {
       const ids = [...new Set(runs.flatMap((r) => r.ids))].filter((i) => exists.has(i) && (!only || only.has(i.toUpperCase())));
       if (!ids.length) { skipped.push({ application: a.name, reason: `${codes.join(', ')} had no failed or blocked cases.` }); continue; }
       try {
-        await launch(res, a, { ids, suite: 'rerun', name: `Re-run failed: ${codes.join(', ')}`.slice(0, 120), rerunOf: runs[0]!.id, confirmProduction: a.name, parallel: 1 });
+        await launch(res, a, { ids, suite: 'rerun', name: `Re-run failed: ${codes.join(', ')}`.slice(0, 120), rerunOf: runs[0]!.id, confirmProduction: a.name, parallel: 1, environmentId: runs[0]!.plan?.environmentId, browser: runs[0]!.plan?.browser, device: runs[0]!.plan?.device });
         started.push({ application: a.name, cases: ids.length, from: codes });
       } catch (e) {
         skipped.push({ application: a.name, reason: e instanceof Error ? e.message : String(e) });
@@ -1484,7 +1560,7 @@ export function createDashboard(deps: DashboardDeps) {
     const a = await registry.getApplication(r.application_id);
     const plan = r.plan ?? {};
     // The same cases as before (not the suite as it is today), under the same suite name.
-    res.status(202).json(await launch(res, a, { ids: plan.ids, sections: plan.sections, suite: r.suite || (plan.ids ? 'custom' : 'all'), name: r.name || undefined, parallel: plan.parallel, video: plan.video, confirmProduction: b.confirmProduction }));
+    res.status(202).json(await launch(res, a, { ids: plan.ids, sections: plan.sections, suite: r.suite || (plan.ids ? 'custom' : 'all'), name: r.name || undefined, parallel: plan.parallel, video: plan.video, confirmProduction: b.confirmProduction, environmentId: plan.environmentId, browser: plan.browser, device: plan.device }));
   });
 
   // A run's configuration as a file, and starting a run from such a file.
@@ -1535,6 +1611,38 @@ export function createDashboard(deps: DashboardDeps) {
     if (!deps.engine) throw new ConflictError('This copy cannot compile or record tests.');
     return deps.engine;
   };
+  const AI_OFF: Record<string, string> = {
+    generation: 'AI test generation is turned off for this workspace (Settings > AI & Test Generation).',
+    failureAnalysis: 'AI failure analysis is turned off for this workspace (Settings > AI & Test Generation).',
+    assistant: 'AI insights and advice are turned off for this workspace (Settings > AI & Test Generation).',
+  };
+  /**
+   * The AI as this workspace has set it up: its chosen model (only from the models the server allows),
+   * its standing instructions, feature switches, and an activity log line for every call.
+   */
+  const engineFor = async (res: Response, feature: 'generation' | 'failureAnalysis' | 'assistant' | 'writing' | 'mapping', req?: Request): Promise<Engine> => {
+    const base = needEngine();
+    const u = me(res);
+    const ai = await getSection(db, u.tenantId, 'ai');
+    if ((feature === 'generation' || feature === 'failureAnalysis' || feature === 'assistant') && !ai[feature]) throw new ConflictError(AI_OFF[feature]!);
+    const allowed = base.allowedModels?.length ? base.allowedModels : [base.model];
+    const model = ai.model && allowed.includes(ai.model) ? ai.model : allowed[0]!;
+    const appIdV = req && typeof req.params?.id === 'string' && /^[0-9a-f-]{36}$/i.test(req.params.id) && req.path.startsWith('/api/apps/') ? req.params.id : null;
+    const log = (r: { inputTokens: number; outputTokens: number } | null) => {
+      if (!ai.activityLog) return;
+      const p = priceFor(model);
+      void db.query(`INSERT INTO ai_activity (tenant_id, actor, feature, application_id, model, input_tokens, output_tokens, cost, ok) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [u.tenantId, u.email, feature, appIdV, model, r?.inputTokens ?? 0, r?.outputTokens ?? 0, r && p ? (r.inputTokens * p.input + r.outputTokens * p.output) / 1e6 : null, Boolean(r)]).catch(() => undefined);
+    };
+    return {
+      ...base, model,
+      orgNotes: ai.useOrgPrompt && ai.orgPrompt ? ai.orgPrompt : undefined,
+      makeLlm: () => {
+        const llm = base.makeLlm(model);
+        return { model: llm.model, complete: async (q) => { try { const r = await llm.complete(q); log(r); return r; } catch (e) { log(null); throw e; } } };
+      },
+    };
+  };
   const queueJob = (res: Response, job: () => ReturnType<RunManager['enqueueJob']>) => {
     try {
       const j = job();
@@ -1560,13 +1668,13 @@ export function createDashboard(deps: DashboardDeps) {
 
   const compileBody = z.object({ ids: idList.optional(), force: z.boolean().default(false), trial: z.boolean().default(true), kind: z.enum(['browser', 'api', 'visual']).default('browser'), revisionOf: caseId.optional() });
   app.post('/api/apps/:id/compile/estimate', need(CAN_APPROVE), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'writing', req);
     const body = compileBody.parse(req.body ?? {});
     const plan = await planCompile({ db, vault, tenantId: me(res).tenantId, applicationId: appId(req) }, e, body);
     res.json({ estimate: plan.estimate, logins: plan.logins, aiConfigured: e.aiConfigured, canUseBrowser: e.canUseBrowser });
   });
   app.post('/api/apps/:id/compile', need(CAN_APPROVE), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'writing', req);
     const { tenantId, registry } = stores(res);
     const id = appId(req);
     const a = await registry.getApplication(id);
@@ -1584,7 +1692,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   app.post('/api/apps/:id/explore', need(CAN_APPROVE), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'writing', req);
     const { tenantId, registry } = stores(res);
     const id = appId(req);
     const a = await registry.getApplication(id);
@@ -1598,7 +1706,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   app.post('/api/apps/:id/cases/:cid/record', need(CAN_APPROVE), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'writing', req);
     const { tenantId, registry, scenarioStore } = stores(res);
     const id = appId(req);
     const a = await registry.getApplication(id);
@@ -1739,7 +1847,8 @@ export function createDashboard(deps: DashboardDeps) {
       await recWrap(async () => s.edit(op as never));
     } else if (verb === 'insights') {
       if (!s.steps.length) throw new ConflictError('Nothing is recorded yet.');
-      const e = deps.engine;
+      const ai = await getSection(db, me(res).tenantId, 'ai');
+      const e = deps.engine && ai.assistant ? await engineFor(res, 'assistant', req) : null;
       if (e?.aiConfigured) {
         try { s.insights = await aiInsights(e.makeLlm(), s.steps, s.input.appName, s.title); }
         catch (err) { s.insights = { ...basicInsights(s.steps, s.input.appName), model: null }; res.json({ session: recView(s), warning: `The AI could not be reached (${err instanceof Error ? err.message.split('\n')[0] : err}). A basic summary is shown instead.` }); return; }
@@ -1814,7 +1923,7 @@ export function createDashboard(deps: DashboardDeps) {
 
   // ---- repair suggestions ----
   app.post('/api/apps/:id/cases/:cid/repair', need(CAN_APPROVE), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'writing', req);
     const { tenantId, registry, compiledStore } = stores(res);
     const id = appId(req);
     const a = await registry.getApplication(id);
@@ -1903,38 +2012,52 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   const publicAlerts = async (tenantId: string) => {
-    const a = await new AlertStore(db, tenantId).get();
+    const a = await new AlertStore(db, tenantId, vault).get();
     return {
-      emails: a.emails, webhookUrl: a.webhookUrl, onFailure: a.onFailure, onRecovery: a.onRecovery, scheduledOnly: a.scheduledOnly,
+      emails: a.emails, webhookSet: Boolean(a.webhookUrl), webhookHint: hint(a.webhookUrl), slackSet: Boolean(a.slackUrl), slackHint: hint(a.slackUrl), teamsSet: Boolean(a.teamsUrl), teamsHint: hint(a.teamsUrl),
+      events: a.events, onFailure: a.onFailure, onRecovery: a.onRecovery, scheduledOnly: a.scheduledOnly,
       lastSentAt: a.lastSentAt?.toISOString() ?? null, lastError: a.lastError, emailIsReal: deps.mailKind !== 'console',
     };
   };
+  registerSettingsRoutes(app, { db, need, me, scope, engine: deps.engine, blockPrivateTargets: deps.blockPrivateTargets, publicAlerts, emailIsReal: deps.mailKind !== 'console' });
   app.get('/api/alerts', need(), async (_req, res) => {
     res.json({ alerts: await publicAlerts(me(res).tenantId) });
   });
-  app.put('/api/alerts', need(CAN_MANAGE), async (req, res) => {
+  // Addresses: leave one out to keep what is saved, send "" or null to remove it. They are never sent back.
+  app.put('/api/alerts', need(EDITORS.notifications), async (req, res) => {
     const { tenantId } = stores(res);
+    const url = z.string().trim().max(500).nullable().optional();
     const body = z
       .object({
-        emails: z.array(z.string().trim().toLowerCase().email().max(200)).max(10),
-        webhookUrl: z.string().trim().max(500).nullable(),
+        emails: z.array(z.string().trim().toLowerCase().email().max(200)).max(20),
+        webhookUrl: url, slackUrl: url, teamsUrl: url,
+        events: z.record(z.string(), z.record(z.string(), z.boolean())).optional(),
         onFailure: z.boolean(),
         onRecovery: z.boolean(),
         scheduledOnly: z.boolean(),
       })
       .parse(req.body ?? {});
-    const webhookUrl = body.webhookUrl || null;
-    if (webhookUrl) {
-      const problem = (deps.alerter ?? new Alerter({ db, mailer: { kind: 'memory', send: async () => undefined }, publicUrl: '', blockPrivateTargets: deps.blockPrivateTargets })).checkWebhook(webhookUrl);
-      if (problem) {
-        res.status(400).json({ error: problem });
-        return;
-      }
+    const checker = deps.alerter ?? new Alerter({ db, mailer: { kind: 'memory', send: async () => undefined }, publicUrl: '', blockPrivateTargets: deps.blockPrivateTargets });
+    const problem = (body.webhookUrl && checker.checkWebhook(body.webhookUrl)) || (body.slackUrl && checker.checkChannel('slack', body.slackUrl)) || (body.teamsUrl && checker.checkChannel('teams', body.teamsUrl));
+    if (problem) {
+      res.status(400).json({ error: problem });
+      return;
     }
-    await new AlertStore(db, tenantId).put({ ...body, emails: [...new Set(body.emails)], webhookUrl });
+    const store = new AlertStore(db, tenantId, vault);
+    const before = await store.get();
+    const events = body.events ? normaliseEvents(body.events) : undefined;
+    await store.put({ ...body, emails: [...new Set(body.emails)], events });
+    const changed = [
+      ...(JSON.stringify(before.emails) !== JSON.stringify([...new Set(body.emails)]) ? ['emails'] : []),
+      ...(['webhookUrl', 'slackUrl', 'teamsUrl'] as const).filter((k) => body[k] !== undefined && (body[k] || null) !== before[k]),
+      ...(events && JSON.stringify(events) !== JSON.stringify(before.events) ? ['events'] : []),
+      ...(['onFailure', 'onRecovery', 'scheduledOnly'] as const).filter((k) => body[k] !== before[k]),
+    ];
+    // Addresses are secrets: the audit log says they changed, never what they are.
+    if (changed.length) await audit(db, tenantId, me(res).email, 'setting.changed', 'Notifications & Alerts', { changed }, req.ip ?? '');
     res.json({ alerts: await publicAlerts(tenantId) });
   });
-  app.post('/api/alerts/test', need(CAN_MANAGE), async (_req, res) => {
+  app.post('/api/alerts/test', need(EDITORS.notifications), async (_req, res) => {
     if (!deps.alerter) {
       res.status(501).json({ error: 'Alerts are not set up on this copy.' });
       return;
@@ -2178,7 +2301,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   app.post('/api/run-results/:rid/analysis', need(CAN_RUN), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'failureAnalysis', req);
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
     const { tenantId } = stores(res);
     const x = await resultRow(res, uuid.parse(req.params.rid));
@@ -2318,7 +2441,7 @@ export function createDashboard(deps: DashboardDeps) {
     const notified = (await db.query(`SELECT detail, created_by, created_at FROM failure_actions WHERE tenant_id = $1 AND result_id = $2 AND action = 'notify' ORDER BY created_at DESC LIMIT 1`, [tenantId, x.id])).rows[0] as any;
     const defects = Number((await db.query(`SELECT count(*)::int AS n FROM defects WHERE tenant_id = $1 AND result_id = $2`, [tenantId, x.id])).rows[0]?.n ?? 0);
     const team = (await db.query(`SELECT role, count(*)::int AS n FROM users WHERE tenant_id = $1 GROUP BY role`, [tenantId])).rows as any[];
-    const alerts = await new AlertStore(db, tenantId).get();
+    const alerts = await new AlertStore(db, tenantId, vault).get();
     const c = cases.get(x.scenario_external_id);
     res.json({
       group: { id: sig.key, label: sig.label, errorType: sig.errorType, endpoint: sig.endpoint, area: areaOf(f, ai) },
@@ -2345,7 +2468,7 @@ export function createDashboard(deps: DashboardDeps) {
     const [me0] = await failedResults(tenantId, 'rr.id = $2', [x.id]);
     const roles = [...(b.audiences.includes('qa') ? ['qa_manager', 'qa_lead', 'qa_engineer', 'tester'] : []), ...(b.audiences.includes('admins') ? ['owner', 'admin'] : [])];
     const emails = roles.length ? ((await db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role = ANY($2::text[])`, [tenantId, roles])).rows as any[]).map((r) => r.email as string) : [];
-    const alerts = await new AlertStore(db, tenantId).get();
+    const alerts = await new AlertStore(db, tenantId, vault).get();
     if (b.audiences.includes('alerts')) emails.push(...alerts.emails);
     const webhook = b.audiences.includes('alerts') && Boolean(alerts.webhookUrl);
     if (!emails.length && !webhook) throw new ConflictError('Nobody to send to: those groups have no one in them. Add people under Team & Access or alert addresses on the application.');
@@ -2436,7 +2559,7 @@ export function createDashboard(deps: DashboardDeps) {
   });
 
   app.post('/api/reports/ai', need(), async (req, res) => {
-    const e = needEngine();
+    const e = await engineFor(res, 'assistant', req);
     if (!e.aiConfigured) throw new ConflictError('The AI key is not set. Put ANTHROPIC_API_KEY in the .env file and restart.');
     const f = await reportFilters(res, req.body ?? {});
     const report = await buildReport(db, me(res).tenantId, f);
@@ -2528,6 +2651,11 @@ export function createDashboard(deps: DashboardDeps) {
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, number, title, severity, status, source, created_by, created_at`,
         [tenantId, x.application_id, x.run_id, x.id, x.scenario_external_id, n, b.title, b.description, b.severity, b.source, me(res).email])).rows[0];
     });
+    const appName = ((await db.query(`SELECT name FROM applications WHERE id = $1`, [x.application_id])).rows[0] as any)?.name ?? '';
+    void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(d!.number).padStart(4, '0')} raised in ${appName}`, [
+      `${me(res).email} raised ${b.severity} defect DEF-${String(d!.number).padStart(4, '0')}: ${b.title}`, `Case ${x.scenario_external_id}.`,
+      ...(deps.alerter?.publicUrl ? [`Open the run (sign in first): ${deps.alerter.publicUrl.replace(/\/$/, '')}/#/run/${x.run_id}`] : []),
+    ]);
     res.status(201).json({ defect: d });
   });
   app.get('/api/test-runs/:id/defects', need(), async (req, res) => {
@@ -2538,8 +2666,10 @@ export function createDashboard(deps: DashboardDeps) {
   app.patch('/api/defects/:id', need(CAN_RUN), async (req, res) => {
     const { tenantId } = stores(res);
     const b = z.object({ status: z.enum(['open', 'in_progress', 'fixed', 'closed', 'wont_fix']).optional(), severity: z.enum(['S1', 'S2', 'S3', 'S4']).optional(), title: z.string().trim().min(3).max(140).optional() }).parse(req.body ?? {});
-    const r = await db.query(`UPDATE defects SET status = COALESCE($3, status), severity = COALESCE($4, severity), title = COALESCE($5, title), updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING id`, [tenantId, uuid.parse(req.params.id), b.status ?? null, b.severity ?? null, b.title ?? null]);
+    const r = await db.query(`UPDATE defects SET status = COALESCE($3, status), severity = COALESCE($4, severity), title = COALESCE($5, title), updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING id, number, title, status, severity`, [tenantId, uuid.parse(req.params.id), b.status ?? null, b.severity ?? null, b.title ?? null]);
     if (!r.rows.length) throw new NotFoundError('Defect not found.');
+    const dd = r.rows[0] as any;
+    if (b.status || b.severity) void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(dd.number).padStart(4, '0')} updated`, [`${me(res).email} changed DEF-${String(dd.number).padStart(4, '0')} (${dd.title}): status ${dd.status.replace('_', ' ')}, severity ${dd.severity}.`]);
     res.json({ ok: true });
   });
 

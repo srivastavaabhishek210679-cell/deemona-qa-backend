@@ -17,6 +17,8 @@ export interface AccessDeps {
   policyOf: (res: Response) => Policy;
   clientOf: (req: Request) => ClientInfo;
   scope: (res: Response) => string[] | null;
+  /** Tells the owners and admins that a critical change waits for them. */
+  notifyApproval?: (tenantId: string, summary: string, by: string) => Promise<void>;
 }
 
 const uuid = z.string().uuid();
@@ -130,6 +132,7 @@ export function registerAccessRoutes(app: Express, d: AccessDeps): void {
       const id = (await db.query(`INSERT INTO approval_requests (tenant_id, action, payload, summary, requested_by, requested_by_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
         [u.tenantId, c.action, JSON.stringify(c), summary, u.email, u.userId])).rows[0] as any;
       await log(req, res, 'approval.requested', summary, { approvalId: id.id });
+      void d.notifyApproval?.(u.tenantId, summary, u.email).catch(() => undefined);
       res.status(202).json({ pending: true, approvalId: id.id, message: `Sent for approval: ${summary}. Another owner or admin must approve it.` });
       return;
     }

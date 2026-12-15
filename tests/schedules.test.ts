@@ -275,7 +275,7 @@ describe('schedules and alerts in the dashboard', () => {
     otherAppId = (await new TenantRegistry(db, vault, b.tenantId).createApplication({ name: 'Secret', baseUrl: 'https://secret.example.com' })).id;
     const auth = new AuthService(db, new MemoryMailer(), { publicUrl: `http://${HOST}`, allowRegistration: false });
     const manager = new RunManager(async () => { throw new Error('not used'); });
-    dash = createDashboard({ db, vault, auth, allowedHosts: [HOST], manager, mailKind: 'console', alerter: new Alerter({ db, mailer, publicUrl: `http://${HOST}`, fetchImpl: (async () => new Response('ok')) as unknown as typeof fetch }), rateLimitScale: 1000 });
+    dash = createDashboard({ db, vault, auth, allowedHosts: [HOST], manager, mailKind: 'console', alerter: new Alerter({ db, mailer, vault, publicUrl: `http://${HOST}`, fetchImpl: (async () => new Response('ok')) as unknown as typeof fetch }), rateLimitScale: 1000 });
     const n = Math.random().toString(36).slice(2, 8);
     const signIn = async (tenant: string, email: string, role: 'owner' | 'viewer') => {
       await admin.addUser(tenant, email, role);
@@ -323,12 +323,18 @@ describe('schedules and alerts in the dashboard', () => {
 
   it('saves alert settings for owners and admins only, and can send a test', async () => {
     const empty = (await get('/api/alerts').expect(200)).body.alerts;
-    expect(empty).toMatchObject({ emails: [], webhookUrl: null, onFailure: true, emailIsReal: false });
+    expect(empty).toMatchObject({ emails: [], webhookSet: false, onFailure: true, emailIsReal: false });
+    expect(empty.webhookUrl).toBeUndefined();
     await send('put', '/api/alerts', { emails: ['a@x.test'], webhookUrl: null, onFailure: true, onRecovery: true, scheduledOnly: false }, () => viewer).expect(403);
     await send('put', '/api/alerts', { emails: ['not an email'], webhookUrl: null, onFailure: true, onRecovery: true, scheduledOnly: false }).expect(400);
     await send('put', '/api/alerts', { emails: [], webhookUrl: 'javascript:alert(1)', onFailure: true, onRecovery: true, scheduledOnly: false }).expect(400);
     const saved = await send('put', '/api/alerts', { emails: ['A@x.test', 'a@x.test', 'b@x.test'], webhookUrl: 'https://hooks.example.com/z', onFailure: true, onRecovery: false, scheduledOnly: true }).expect(200);
-    expect(saved.body.alerts).toMatchObject({ emails: ['a@x.test', 'b@x.test'], webhookUrl: 'https://hooks.example.com/z', onRecovery: false, scheduledOnly: true });
+    expect(saved.body.alerts).toMatchObject({ emails: ['a@x.test', 'b@x.test'], webhookSet: true, webhookHint: '…om/z', onRecovery: false, scheduledOnly: true });
+    // The address is a secret: never sent back, and stored sealed.
+    expect(JSON.stringify(saved.body)).not.toContain('hooks.example.com');
+    const row = (await db.query(`SELECT webhook_url, webhook_sealed FROM alert_settings WHERE webhook_sealed IS NOT NULL`)).rows[0] as any;
+    expect(row.webhook_url).toBeNull();
+    expect(row.webhook_sealed).not.toContain('hooks.example.com');
     expect((await get('/api/alerts', () => other)).body.alerts.emails).toEqual([]); // another workspace sees none of it
     const test = await send('post', '/api/alerts/test').expect(200);
     expect(test.body.sent).toEqual(['a@x.test', 'b@x.test', 'webhook']);

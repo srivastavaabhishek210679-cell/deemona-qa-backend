@@ -72,7 +72,14 @@ export function selectScenarios(all: StoredScenario[], ids?: string[], sections?
 
 export async function runApplication(req: RunRequest): Promise<RunOutcome> {
   const registry = new TenantRegistry(req.db, req.vault, req.tenantId);
-  const app = await registry.getApplication(req.applicationId);
+  const app0 = await registry.getApplication(req.applicationId);
+  // A run in another environment of the application uses that environment's address.
+  const envId = req.meta?.plan?.environmentId;
+  const env = envId ? (await req.db.query(`SELECT name, kind, base_url, status FROM app_environments WHERE tenant_id = $1 AND application_id = $2 AND id = $3`, [req.tenantId, app0.id, envId])).rows[0] as any : null;
+  if (envId && !env) throw new Error('That environment no longer exists.');
+  if (env && env.status !== 'active') throw new Error(`The ${env.name} environment is inactive.`);
+  const app = env ? { ...app0, baseUrl: env.base_url as string, environment: env.kind as string } : app0;
+  if (env && req.meta) req.meta = { ...req.meta, environment: env.kind };
   const scenarios = selectScenarios(await new ScenarioStore(req.db, req.tenantId).list(app.id), req.ids, req.sections);
   if (!scenarios.length) throw new Error('No scenarios match. Import a document first, or check the --ids / --section filter.');
   const compiled = await new CompiledTestStore(req.db, req.tenantId).currentFor(app.id);
@@ -123,6 +130,8 @@ export async function runApplication(req: RunRequest): Promise<RunOutcome> {
       noSandbox: req.noSandbox,
       headless: req.headless,
       video: Boolean(req.meta?.plan?.video),
+      browser: req.meta?.plan?.browser,
+      device: req.meta?.plan?.device,
       // Close-match locators for actions; every use is reported on the result. QA_HEAL=0 switches it off.
       heal: req.heal ?? process.env.QA_HEAL !== '0',
       visual: new DbVisualStore(req.db, req.tenantId, app.id),

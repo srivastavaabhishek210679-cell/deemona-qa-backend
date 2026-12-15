@@ -638,6 +638,63 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX audit_events_tenant ON audit_events (tenant_id, at DESC);
     `,
   },
+  {
+    id: '021_settings',
+    sql: `
+      -- Workspace settings, one row per section. Secrets inside are sealed with the master key.
+      CREATE TABLE org_settings (
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        section text NOT NULL,
+        body jsonb NOT NULL DEFAULT '{}',
+        updated_by text NOT NULL DEFAULT '',
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (tenant_id, section)
+      );
+      -- An application can be tested in several environments, each at its own address.
+      -- The primary one mirrors the application's own address and environment.
+      CREATE TABLE app_environments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        kind text NOT NULL CHECK (kind IN ('production','uat','staging','development','other')),
+        base_url text NOT NULL,
+        status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','inactive')),
+        notes text NOT NULL DEFAULT '',
+        is_primary boolean NOT NULL DEFAULT false,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (application_id, name)
+      );
+      CREATE UNIQUE INDEX app_environments_primary ON app_environments (application_id) WHERE is_primary;
+      INSERT INTO app_environments (tenant_id, application_id, name, kind, base_url, is_primary)
+        SELECT tenant_id, id, initcap(CASE environment WHEN 'uat' THEN 'UAT' ELSE environment END), environment, base_url, true FROM applications;
+      UPDATE app_environments SET name = 'UAT' WHERE name = 'Uat';
+      ALTER TABLE schedules ADD COLUMN environment_id uuid REFERENCES app_environments(id) ON DELETE SET NULL;
+      -- Values of the workspace's custom fields on each case.
+      ALTER TABLE scenarios ADD COLUMN custom jsonb NOT NULL DEFAULT '{}';
+      -- Notifications: which events go to which channel; Slack and Teams addresses sealed.
+      ALTER TABLE alert_settings ADD COLUMN events jsonb;
+      ALTER TABLE alert_settings ADD COLUMN slack_sealed text;
+      ALTER TABLE alert_settings ADD COLUMN teams_sealed text;
+      ALTER TABLE alert_settings ADD COLUMN webhook_sealed text;
+      -- Every call to the AI, when the workspace keeps the AI activity log.
+      CREATE TABLE ai_activity (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        at timestamptz NOT NULL DEFAULT now(),
+        actor text NOT NULL DEFAULT '',
+        feature text NOT NULL,
+        application_id uuid REFERENCES applications(id) ON DELETE SET NULL,
+        model text NOT NULL,
+        input_tokens integer NOT NULL DEFAULT 0,
+        output_tokens integer NOT NULL DEFAULT 0,
+        cost numeric,
+        ok boolean NOT NULL DEFAULT true
+      );
+      CREATE INDEX ai_activity_tenant ON ai_activity (tenant_id, at DESC);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

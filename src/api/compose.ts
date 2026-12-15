@@ -1,4 +1,6 @@
 import { loadPolicy } from '../access/policy.js';
+import { getSection } from '../settings/store.js';
+import { RetentionScheduler } from '../settings/retention.js';
 import { LiveRecorder } from '../recorder/live.js';
 import { ReportScheduler } from '../reports/scheduled.js';
 import path from 'node:path';
@@ -66,10 +68,14 @@ export function composeDashboard(o: ComposeOptions) {
   const evidenceDir = path.join(o.dataDir, 'evidence');
   const blockPrivateTargets = Boolean(config.QA_PUBLIC_URL) && !/^(localhost|127\.|\[::1\])/.test(publicHost);
   const startRun: StartRun = async (r) => {
+    // The workspace's execution defaults: case timeout, and the browser and device when the run did not choose.
+    const ex = await getSection(o.db, r.tenantId, 'execution');
+    const plan = r.meta?.plan ?? {};
+    const meta = { ...(r.meta ?? {}), plan: { ...plan, browser: plan.browser ?? ex.defaultBrowser, device: plan.device ?? ex.defaultDevice } };
     const outcome = await runApplication({
       db: o.db, vault: o.vault, tenantId: r.tenantId, applicationId: r.applicationId, evidenceDir,
-      ids: r.ids, sections: r.sections, inbox: o.inbox(), concurrency: r.concurrency ?? 1, scenarioTimeoutMs: 120_000,
-      headless: r.headless, trigger: r.trigger ?? 'dashboard', meta: r.meta, signal: r.signal, onResult: r.onResult, ...o.browserOpts(),
+      ids: r.ids, sections: r.sections, inbox: o.inbox(), concurrency: r.concurrency ?? 1, scenarioTimeoutMs: ex.timeoutSeconds * 1000,
+      headless: r.headless, trigger: r.trigger ?? 'dashboard', meta, signal: r.signal, onResult: r.onResult, ...o.browserOpts(),
     });
     try {
       const appRow = (await new TenantRegistry(o.db, o.vault, r.tenantId).listApplications()).find((a) => a.id === r.applicationId);
@@ -80,12 +86,13 @@ export function composeDashboard(o: ComposeOptions) {
 
   const engine: Engine = {
     model: config.QA_AI_MODEL,
+    allowedModels: [...new Set([config.QA_AI_MODEL, ...(config.QA_AI_MODELS ?? '').split(',').map((m) => m.trim()).filter((m) => /^[\w.-]{3,80}$/.test(m))])],
     aiConfigured: Boolean(config.ANTHROPIC_API_KEY),
     // A hosted copy has no screen, so it cannot open the browser windows that mapping, recording and trial runs need.
     canUseBrowser: !blockPrivateTargets,
-    makeLlm: () => {
+    makeLlm: (model?: string) => {
       if (!config.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set in .env, so tests cannot be compiled.');
-      return new AnthropicLlm(config.ANTHROPIC_API_KEY, config.QA_AI_MODEL);
+      return new AnthropicLlm(config.ANTHROPIC_API_KEY, model || config.QA_AI_MODEL);
     },
     makeTrial: realEngineParts.makeTrialRunner,
     explore: realEngineParts.exploreApp,
@@ -95,9 +102,17 @@ export function composeDashboard(o: ComposeOptions) {
     debugDir: path.join(o.dataDir, 'debug'),
     browserOpts: o.browserOpts,
   };
-  const alerter = new Alerter({ db: o.db, mailer, publicUrl, blockPrivateTargets });
+  const alerter = new Alerter({ db: o.db, mailer, publicUrl, blockPrivateTargets, vault: o.vault });
   const manager = new RunManager(startRun, {
     onFinished: async (run: ManagedRun) => {
+      // Tests the AI just wrote wait for review: tell the people who approve, if they want to know.
+      if ((run.kind === 'compile' || run.kind === 'repair') && run.state === 'finished') {
+        const n = Number(((await o.db.query(`SELECT count(*)::int AS n FROM compiled_tests c WHERE c.tenant_id = $1 AND c.application_id = $2 AND c.status = 'pending_review' AND c.created_at >= now() - interval '1 day'`, [run.tenantId, run.applicationId]).catch(() => ({ rows: [] }))).rows[0] as any)?.n ?? 0);
+        if (n) {
+          const to = ((await o.db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role IN ('owner','admin','qa_manager','qa_lead') AND disabled_at IS NULL AND password_hash IS NOT NULL`, [run.tenantId])).rows as any[]).map((r) => r.email as string);
+          await alerter.event(run.tenantId, 'approval', `Deemona QA: ${n} test${n === 1 ? '' : 's'} of ${run.applicationName} wait for review`, [`${n} test${n === 1 ? '' : 's'} written for ${run.applicationName} wait for a person to read and approve ${n === 1 ? 'it' : 'them'} before ${n === 1 ? 'it runs' : 'they run'}.`, `Open the application in Deemona QA and review the tests marked Pending review.`], to);
+        }
+      }
       if (run.kind !== 'run') return;
       if (run.scheduleId) {
         const line = runSummaryLine(run);
@@ -108,6 +123,7 @@ export function composeDashboard(o: ComposeOptions) {
   });
   const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL });
   const reportScheduler = new ReportScheduler(o.db, mailer, publicUrl);
+  const retention = new RetentionScheduler(o.db);
 
   // The Test Recorder runs an invisible browser here and shows it in the page, so it also works on a hosted copy.
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
@@ -129,5 +145,5 @@ export function composeDashboard(o: ComposeOptions) {
     reportMailer: mailer,
     publicUrl,
   });
-  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler };
+  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler, retention };
 }

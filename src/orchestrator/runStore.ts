@@ -28,7 +28,9 @@ export interface RunMeta {
   triggeredBy?: string;
   rerunOf?: string;
   /** What was asked for, so the run can be repeated or exported. */
-  plan?: { ids?: string[]; sections?: string[]; parallel?: number; video?: boolean };
+  plan?: { ids?: string[]; sections?: string[]; parallel?: number; video?: boolean; environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios' };
+  /** The environment kind the run uses, when it is not the application's own. */
+  environment?: string;
 }
 
 /** Saves run progress and results for one tenant. */
@@ -38,11 +40,11 @@ export class RunStore {
   async createRun(applicationId: string, trigger = 'manual', meta: RunMeta = {}): Promise<string> {
     const { rows } = await this.db.query<{ id: string }>(
       `INSERT INTO runs (tenant_id, application_id, trigger, name, suite, environment, triggered_by, rerun_of, plan)
-       SELECT $1, a.id, $3, $4, $5, a.environment, $6,
+       SELECT $1, a.id, $3, $4, $5, COALESCE(NULLIF($9, ''), a.environment), $6,
               (SELECT id FROM runs WHERE tenant_id = $1 AND id = $7::uuid), $8
          FROM applications a WHERE a.tenant_id = $1 AND a.id = $2
        RETURNING id`,
-      [this.tenantId, applicationId, trigger, (meta.name ?? '').slice(0, 120), (meta.suite ?? '').slice(0, 80), (meta.triggeredBy ?? '').slice(0, 200), meta.rerunOf ?? null, JSON.stringify(meta.plan ?? {})],
+      [this.tenantId, applicationId, trigger, (meta.name ?? '').slice(0, 120), (meta.suite ?? '').slice(0, 80), (meta.triggeredBy ?? '').slice(0, 200), meta.rerunOf ?? null, JSON.stringify(meta.plan ?? {}), meta.environment ?? ''],
     );
     if (!rows[0]) throw new Error('Application not found for this workspace.');
     return rows[0].id;

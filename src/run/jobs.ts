@@ -25,7 +25,12 @@ export interface Engine {
   aiConfigured: boolean;
   /** False on a hosted copy: it has no screen to open a browser window on. */
   canUseBrowser: boolean;
-  makeLlm(): LlmClient;
+  /** The AI for one call. A model name picks one of allowedModels; without it, the default. */
+  makeLlm(model?: string): LlmClient;
+  /** Models a workspace may choose. The first is the default. */
+  allowedModels?: string[];
+  /** The workspace's standing instructions, added to what the AI is told when writing tests. */
+  orgNotes?: string;
   makeTrial: typeof makeTrialRunner;
   explore: (o: ExploreOptions) => Promise<string | null>;
   record: (o: RecordOptions) => Promise<string>;
@@ -129,7 +134,7 @@ export async function runCompileJob(ids: Ids, e: Engine, ctx: JobContext, opts: 
       // A trial uses one browser, so cases go one after another; without it several can be written at once.
       concurrency: trial ? 1 : 3,
       signal: ctx.signal,
-      options: { llm, appName: app.name, baseUrl: app.baseUrl, stack: app.stack, loginLabels: labels, siteMap: app.siteMap, notes: app.notes, recordings, maxAttempts: 3, dryRun: trial?.dryRun, kind: opts.kind ?? 'browser' },
+      options: { llm, appName: app.name, baseUrl: app.baseUrl, stack: app.stack, loginLabels: labels, siteMap: app.siteMap, notes: [app.notes, e.orgNotes ? `Standing instructions from the organization:\n${e.orgNotes}` : ''].filter(Boolean).join('\n\n'), recordings, maxAttempts: 3, dryRun: trial?.dryRun, kind: opts.kind ?? 'browser' },
       onProgress: (r, done, total) => {
         ctx.report({ id: r.scenarioId, status: r.result, message: stripAnsi(r.note) });
         ctx.note(`${done} of ${total} cases`);

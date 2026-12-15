@@ -15,7 +15,7 @@ async function main() {
   const applied = await migrate(db);
   if (applied.length) console.log(`Applied migrations: ${applied.join(', ')}`);
 
-  const { app, mailer, publicUrl, liveRecorder, scheduler, reportScheduler } = composeDashboard({
+  const { app, mailer, publicUrl, liveRecorder, scheduler, reportScheduler, retention } = composeDashboard({
     db, vault, config: cfg, dataDir: process.env.QA_DATA_DIR ?? './qa-data', port: cfg.PORT,
     inbox: () => (cfg.RESEND_API_KEY && cfg.QA_INBOX_DOMAIN ? new ResendInbox({ apiKey: cfg.RESEND_API_KEY, domain: cfg.QA_INBOX_DOMAIN }) : new MissingInbox()),
     browserOpts: () => ({ chromePath: cfg.QA_CHROME_PATH, noSandbox: Boolean(cfg.QA_NO_SANDBOX) }),
@@ -27,10 +27,12 @@ async function main() {
   // Scheduled runs and scheduled report emails. Before this, a hosted copy never started its schedules.
   scheduler.start();
   reportScheduler.start();
+  retention.start();
 
   const shutdown = async () => {
     scheduler.stop();
     reportScheduler.stop();
+    retention.stop();
     server.close();
     await liveRecorder.shutdown();
     await db.close();

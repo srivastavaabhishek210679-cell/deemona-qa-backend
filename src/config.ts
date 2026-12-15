@@ -8,6 +8,8 @@ const schema = z.object({
   QA_MASTER_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
   ANTHROPIC_API_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
   QA_AI_MODEL: z.preprocess(emptyToUndefined, z.string().default('claude-haiku-4-5')),
+  /** Other models a workspace may choose in Settings, comma-separated. The default model is always allowed. */
+  QA_AI_MODELS: z.preprocess(emptyToUndefined, z.string().optional()),
   RESEND_API_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
   QA_INBOX_DOMAIN: z.preprocess(emptyToUndefined, z.string().optional()),
   QA_CHROME_PATH: z.preprocess(emptyToUndefined, z.string().optional()),

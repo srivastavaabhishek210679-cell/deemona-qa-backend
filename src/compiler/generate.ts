@@ -16,6 +16,10 @@ export interface GenerateSettings {
   language: 'english' | 'hindi';
   appName: string;
   existingTitles: string[];
+  /** The organization's standing instructions (Settings > AI & Test Generation). */
+  orgPrompt?: string;
+  /** Most cases one request may return (Settings). */
+  maxCases?: number;
 }
 export interface GenStep { action: string; data: string; expected: string }
 export interface GenCase {
@@ -52,7 +56,8 @@ Rules:
 - Do not repeat a case that the person lists as already existing.`;
 
 export function generatePrompt(s: GenerateSettings): string {
-  const [lo, hi] = COVERAGE_TARGET[s.coverage];
+  const [lo0, hi0] = COVERAGE_TARGET[s.coverage];
+  const hi = s.maxCases ? Math.min(hi0, s.maxCases) : hi0, lo = Math.min(lo0, hi);
   const cov = s.coverage === 'basic' ? 'Basic: the main happy paths only.' : s.coverage === 'standard' ? 'Standard: happy paths and the important negative cases.' : 'Comprehensive: happy paths, negative cases, boundaries, permissions and edge cases.';
   return [
     `Application: ${s.appName}`,
@@ -62,6 +67,7 @@ export function generatePrompt(s: GenerateSettings): string {
     s.format === 'bdd' ? 'Write each step action in Given / When / Then form ("Given ...", "When ...", "Then ...").' : 'Write each step as a short imperative action ("Open the sign-in page").',
     s.language === 'hindi' ? 'Write titles, steps and expected results in Hindi (Devanagari). Keep JSON keys, types and priorities in English.' : 'Write in clear, simple English.',
     s.existingTitles.length ? `Cases that already exist (do not repeat them):\n- ${s.existingTitles.slice(0, 120).join('\n- ')}` : '',
+    s.orgPrompt?.trim() ? `Standing instructions from the organization:\n${s.orgPrompt.trim().slice(0, 2000)}` : '',
     s.instructions?.trim() ? `Extra instructions from the person:\n${s.instructions.trim().slice(0, 2000)}` : '',
     `Requirements:\n"""\n${s.text.trim()}\n"""`,
   ].filter(Boolean).join('\n\n');
@@ -76,7 +82,7 @@ export function estimateGenerate(s: GenerateSettings, model: string) {
 }
 
 /** Reads the model's JSON, keeping every complete case even when the answer was cut short. */
-export function parseGenerated(text: string, s: Pick<GenerateSettings, 'types' | 'modules' | 'existingTitles'>): GenResult {
+export function parseGenerated(text: string, s: Pick<GenerateSettings, 'types' | 'modules' | 'existingTitles' | 'maxCases'>): GenResult {
   let raw = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
   const start = raw.indexOf('{');
   if (start < 0) throw new Error('The AI did not return any test cases. Try again, or shorten the input.');
@@ -104,6 +110,7 @@ export function parseGenerated(text: string, s: Pick<GenerateSettings, 'types' |
   const seen = new Set<string>();
   const cases: GenCase[] = [];
   for (const c of Array.isArray(obj.cases) ? obj.cases.slice(0, 60) : []) {
+    if (s.maxCases && cases.length >= s.maxCases) { truncated = true; break; }
     const title = String(c?.title ?? '').trim().slice(0, 120);
     const steps: GenStep[] = (Array.isArray(c?.steps) ? c.steps : []).slice(0, 20).map((x: any) =>
       typeof x === 'string' ? { action: x.slice(0, 500), data: '', expected: '' } : { action: String(x?.action ?? '').slice(0, 500), data: String(x?.data ?? '').slice(0, 300), expected: String(x?.expected ?? '').slice(0, 500) },

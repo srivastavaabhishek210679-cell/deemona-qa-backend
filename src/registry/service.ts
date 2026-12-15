@@ -127,6 +127,8 @@ export class TenantAdmin {
  * Constructed per request with the caller's tenant id; every statement
  * filters on it, so one tenant can never see or change another's rows.
  */
+export const ENV_NAME: Record<string, string> = { production: 'Production', uat: 'UAT', staging: 'Staging', development: 'Development', other: 'Other' };
+
 export class TenantRegistry {
   constructor(
     private readonly db: Db,
@@ -162,6 +164,10 @@ export class TenantRegistry {
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING *`,
         [this.tenantId, input.name, input.baseUrl, input.environment ?? 'staging', input.stack ?? '', JSON.stringify(input.loginRecipe ?? {}), input.description ?? ''],
       );
+      // Every application starts with one environment: its own address.
+      const env = input.environment ?? 'staging';
+      await this.db.query(`INSERT INTO app_environments (tenant_id, application_id, name, kind, base_url, is_primary) VALUES ($1,$2,$3,$4,$5,true)`,
+        [this.tenantId, (rows[0] as any).id, ENV_NAME[env] ?? 'Other', env, input.baseUrl]);
       return appFromRow(rows[0]);
     } catch (e: any) {
       if (e?.code === '23505' || String(e?.message).includes('unique')) {
@@ -184,6 +190,9 @@ export class TenantRegistry {
           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
         [this.tenantId, id, next.name, next.baseUrl, next.environment, next.stack, JSON.stringify(next.loginRecipe ?? {}), next.siteMap ?? '', next.notes ?? '', next.description ?? '', next.status ?? 'active'],
       );
+      if (patch.baseUrl !== undefined || patch.environment !== undefined) {
+        await this.db.query(`UPDATE app_environments SET base_url = $3, kind = $4 WHERE tenant_id = $1 AND application_id = $2 AND is_primary`, [this.tenantId, id, next.baseUrl, next.environment]);
+      }
       return appFromRow(rows[0]);
     } catch (e: any) {
       if (e?.code === '23505' || String(e?.message).includes('unique')) {

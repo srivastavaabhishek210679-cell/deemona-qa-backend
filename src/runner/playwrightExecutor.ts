@@ -1,4 +1,4 @@
-import { HIDE_WEBDRIVER_JS, launchBrowser, ordinaryContextOptions } from './stealth.js';
+import { deviceOptions, HIDE_WEBDRIVER_JS, launchBrowser, ordinaryContextOptions, type BrowserName, type DeviceName } from './stealth.js';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -81,6 +81,10 @@ export interface PlaywrightExecutorOptions {
   heal?: boolean;
   /** Where reference screenshots for visual checks live. Without it, visual() asks for a person to look. */
   visual?: VisualStore;
+  /** Which browser engine runs the cases (default Chrome). */
+  browser?: BrowserName;
+  /** Emulate a phone instead of a desktop window. */
+  device?: DeviceName;
 }
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -92,7 +96,8 @@ export class PlaywrightExecutor implements Executor {
 
   async start(): Promise<void> {
     if (this.browser) return;
-    this.browser = await launchBrowser({ headless: this.opts.headless, chromePath: this.opts.chromePath, noSandbox: this.opts.noSandbox });
+    deviceOptions(this.opts.device, this.opts.browser ?? 'chromium'); // refuses impossible pairs before starting
+    this.browser = await launchBrowser({ headless: this.opts.headless, chromePath: this.opts.chromePath, noSandbox: this.opts.noSandbox, browser: this.opts.browser });
   }
 
 
@@ -200,11 +205,14 @@ export class PlaywrightExecutor implements Executor {
     await mkdir(dir, { recursive: true });
 
     // A fresh context per scenario keeps cookies and storage from leaking between cases.
+    const phone = deviceOptions(this.opts.device, this.opts.browser ?? 'chromium');
+    const size = phone?.viewport ?? this.opts.viewport ?? { width: 1280, height: 800 };
     const makeContext = async (video: boolean) => browser.newContext({
       ...(await ordinaryContextOptions(browser)),
-      viewport: this.opts.viewport ?? { width: 1280, height: 800 },
+      viewport: size,
+      ...(phone ?? {}),
       baseURL: this.opts.baseUrl,
-      ...(video ? { recordVideo: { dir, size: this.opts.viewport ?? { width: 1280, height: 800 } } } : {}),
+      ...(video ? { recordVideo: { dir, size } } : {}),
     });
     let context = await makeContext(Boolean(this.opts.video));
     let page: Page;
