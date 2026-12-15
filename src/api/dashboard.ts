@@ -32,7 +32,8 @@ import { generateCases, estimateGenerate, idCode, type GenCase } from '../compil
 import { documentText } from '../docs/text.js';
 import { FIELDS, REQUIRED, autoMap, checkRows, headerSignature, readImportFile, scenariosFromText, type Mapping, type ReadFile } from '../docs/wizard.js';
 import ExcelJS from 'exceljs';
-import { analyseFailure, confirmedFacts, errorType, type AnalysisInput, type StepRow } from '../compiler/failureAnalysis.js';
+import { analyseFailure, confirmedFacts, errorType, type AiAnalysis, type AnalysisInput, type StepRow } from '../compiler/failureAnalysis.js';
+import { AREAS, AREA_LABEL, areaOf, confidencePct, signature, similarity } from '../analysis/groups.js';
 import { LiveRecorder, RecorderError, availableBrowsers, type LiveSession } from '../recorder/live.js';
 import { codeFor, stepRowsFor } from '../recorder/steps.js';
 import { aiInsights, basicInsights } from '../recorder/insights.js';
@@ -1356,7 +1357,7 @@ export function createDashboard(deps: DashboardDeps) {
   // Re-run the failed and blocked cases of chosen runs. Each becomes a new run linked to the one it repeats.
   app.post('/api/test-runs/rerun', need(CAN_RUN), async (req, res) => {
     const { tenantId, registry, scenarioStore } = stores(res);
-    const b = z.object({ runIds: z.array(uuid).min(1).max(25), confirmProduction: z.record(z.string(), z.string().max(200)).default({}) }).parse(req.body ?? {});
+    const b = z.object({ runIds: z.array(uuid).min(1).max(25), cases: idList.optional(), confirmProduction: z.record(z.string(), z.string().max(200)).default({}) }).parse(req.body ?? {});
     const src = (await db.query(
       `SELECT r.id, r.application_id, r.created_at, (SELECT count(*) FROM runs r2 WHERE r2.tenant_id = $1 AND (r2.created_at, r2.id) <= (r.created_at, r.id))::int AS seq,
               ARRAY(SELECT scenario_external_id FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review') ORDER BY scenario_external_id) AS ids
@@ -1378,7 +1379,8 @@ export function createDashboard(deps: DashboardDeps) {
       const a = apps.get(appIdV)!;
       const codes = runs.map((r) => 'RUN-' + String(r.seq).padStart(4, '0'));
       const exists = new Set((await scenarioStore.list(a.id)).map((c) => c.id));
-      const ids = [...new Set(runs.flatMap((r) => r.ids))].filter((i) => exists.has(i));
+      const only = b.cases ? new Set(b.cases.map((c) => c.toUpperCase())) : null;
+      const ids = [...new Set(runs.flatMap((r) => r.ids))].filter((i) => exists.has(i) && (!only || only.has(i.toUpperCase())));
       if (!ids.length) { skipped.push({ application: a.name, reason: `${codes.join(', ')} had no failed or blocked cases.` }); continue; }
       try {
         await launch(res, a, { ids, suite: 'rerun', name: `Re-run failed: ${codes.join(', ')}`.slice(0, 120), rerunOf: runs[0]!.id, confirmProduction: a.name, parallel: 1 });
@@ -2106,6 +2108,210 @@ export function createDashboard(deps: DashboardDeps) {
     await db.query(`INSERT INTO result_analyses (tenant_id, result_id, model, body, input_tokens, output_tokens, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
       [tenantId, x.id, e.model, JSON.stringify(out.analysis), out.inputTokens, out.outputTokens, me(res).email]);
     res.json({ ...out.analysis, model: e.model, tokens: { input: out.inputTokens, output: out.outputTokens }, by: me(res).email, at: new Date().toISOString(), cost: (() => { const p = priceFor(e.model); return p ? (out.inputTokens * p.input + out.outputTokens * p.output) / 1e6 : null; })() });
+  });
+
+
+  // ---- AI Failure Analysis: groups, similar failures, trends and controlled actions ----
+  const runCodes = async (tenantId: string) => new Map(((await db.query(`SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id)::int AS seq FROM runs WHERE tenant_id = $1`, [tenantId])).rows as any[]).map((r) => [r.id as string, code4(r.seq)]));
+  /** Failed and blocked results with their network and console text and latest AI answer. */
+  const failedResults = async (tenantId: string, where: string, args: unknown[]) => (await db.query(
+    `SELECT rr.id, rr.run_id, rr.scenario_external_id AS case_id, rr.status, rr.message, rr.duration_ms, rr.created_at, r.application_id,
+            COALESCE((SELECT string_agg(e.detail, E'\n') FROM evidence e WHERE e.result_id = rr.id AND e.kind = 'network'), '') AS network,
+            COALESCE((SELECT string_agg(e.detail, E'\n') FROM evidence e WHERE e.result_id = rr.id AND e.kind = 'console'), '') AS console,
+            (SELECT x.body FROM result_analyses x WHERE x.result_id = rr.id ORDER BY x.created_at DESC LIMIT 1) AS ai
+       FROM run_results rr JOIN runs r ON r.id = rr.run_id
+      WHERE rr.tenant_id = $1 AND rr.status IN ('fail','blocked','needs_review') AND ${where}
+      ORDER BY rr.created_at DESC LIMIT 3000`, [tenantId, ...args])).rows as any[];
+  const PRIO_RISK: Record<string, number> = { critical: 3, high: 2, medium: 1, low: 0 };
+  const RISKS = ['low', 'medium', 'high', 'critical'] as const;
+
+  app.get('/api/failure-analysis', need(), async (req, res) => {
+    const { tenantId, registry, scenarioStore, compiledStore } = stores(res);
+    const q = z.object({ app: uuid.optional().or(z.literal('')), run: uuid.optional().or(z.literal('')) }).parse(req.query);
+    const appF = q.app || null;
+    if (appF) await registry.getApplication(appF);
+    const runs = (await db.query(
+      `SELECT * FROM (SELECT r.id, r.application_id, a.name AS app_name, a.environment AS app_env, r.environment, r.name, r.suite, r.status, r.created_at, r.started_at, r.finished_at,
+              ROW_NUMBER() OVER (ORDER BY r.created_at, r.id)::int AS seq,
+              (SELECT count(*) FROM run_results rr WHERE rr.run_id = r.id AND rr.status IN ('fail','blocked','needs_review'))::int AS fails,
+              (SELECT count(*) FROM run_results rr WHERE rr.run_id = r.id)::int AS total
+         FROM runs r JOIN applications a ON a.id = r.application_id WHERE r.tenant_id = $1) x
+        WHERE ($2::uuid IS NULL OR application_id = $2::uuid) AND status IN ('completed','cancelled','failed') ORDER BY created_at DESC LIMIT 40`, [tenantId, appF])).rows as any[];
+    const pick = (q.run && runs.find((r) => r.id === q.run)) || runs.find((r) => r.fails > 0) || runs[0];
+    const runOpts = runs.map((r) => ({ id: r.id, code: code4(r.seq), name: r.name || r.app_name, appName: r.app_name, at: r.started_at ?? r.created_at, fails: r.fails, total: r.total }));
+    if (!pick) { res.json({ runs: runOpts, run: null }); return; }
+    if (q.run && pick.id !== q.run) throw new NotFoundError('Run not found.');
+    const counts = Object.fromEntries(((await db.query(`SELECT status, count(*)::int AS n FROM run_results WHERE run_id = $1 GROUP BY status`, [pick.id])).rows as any[]).map((r) => [r.status, r.n]));
+    const failed = await failedResults(tenantId, 'rr.run_id = $2', [pick.id]);
+    const cases = new Map((await scenarioStore.list(pick.application_id)).map((c) => [c.id, c]));
+    const history = await failedResults(tenantId, `r.application_id = $2 AND rr.run_id <> $3 AND rr.created_at >= now() - interval '90 days'`, [pick.application_id, pick.id]);
+    const codes = await runCodes(tenantId);
+    const hist = new Map<string, { n: number; runs: Set<string>; first: Date; last: Date; cases: Set<string> }>();
+    for (const x of history) {
+      const k = signature({ message: x.message ?? '', network: x.network }).key;
+      const h0 = hist.get(k) ?? { n: 0, runs: new Set(), first: new Date(x.created_at), last: new Date(x.created_at), cases: new Set() };
+      h0.n++; h0.runs.add(x.run_id); h0.cases.add(x.case_id);
+      if (new Date(x.created_at) < h0.first) h0.first = new Date(x.created_at);
+      if (new Date(x.created_at) > h0.last) h0.last = new Date(x.created_at);
+      hist.set(k, h0);
+    }
+    const rows = failed.map((x) => {
+      const f = { message: x.message ?? '', network: x.network, console: x.console };
+      const sig = signature(f);
+      const c = cases.get(x.case_id);
+      const ai = x.ai as AiAnalysis | null;
+      return {
+        id: x.id, caseId: x.case_id, title: c?.title ?? x.case_id, module: c?.section ?? '', priority: c?.priority ?? 'medium', testType: c?.testType ?? 'functional', status: x.status,
+        message: String(x.message ?? '').split('\n')[0]!.slice(0, 200), errorType: sig.errorType, area: areaOf(f, ai), group: sig.key,
+        analysed: Boolean(ai), confidence: confidencePct(ai), probable: ai?.probableCause?.summary ?? null, risk: ai?.risk ?? null,
+        recommendations: ai?.recommendations ?? [], recommendedFix: ai?.recommendedFix ?? [], regressionSuggestions: ai?.regressionSuggestions ?? [],
+      };
+    });
+    const groupsM = new Map<string, typeof rows>();
+    for (const r of rows) groupsM.set(r.group, [...(groupsM.get(r.group) ?? []), r]);
+    const groups = [...groupsM].map(([key, list]) => {
+      const sig = signature({ message: failed.find((x) => x.id === list[0]!.id)!.message ?? '', network: failed.find((x) => x.id === list[0]!.id)!.network });
+      const h0 = hist.get(key);
+      const analysed = list.filter((x) => x.analysed);
+      return {
+        id: key, label: sig.label, errorType: sig.errorType, endpoint: sig.endpoint, area: list[0]!.area, results: list.map((x) => x.id), cases: list.map((x) => x.caseId),
+        modules: [...new Set(list.map((x) => x.module).filter(Boolean))], probable: analysed[0]?.probable ?? null,
+        confidence: analysed.length ? Math.round(analysed.reduce((n, x) => n + (x.confidence ?? 0), 0) / analysed.length) : null,
+        recurring: h0 ? { occurrences: h0.n, runs: h0.runs.size, cases: h0.cases.size, firstSeen: h0.first.toISOString(), lastSeen: h0.last.toISOString() } : null,
+        risk: RISKS[Math.max(...list.map((x) => Math.max(PRIO_RISK[x.priority] ?? 1, x.risk ? RISKS.indexOf(x.risk as never) : 0)))] ?? 'medium',
+      };
+    }).sort((a, b) => b.results.length - a.results.length);
+    const insights: Record<string, number> = {};
+    for (const r of rows) insights[r.area] = (insights[r.area] ?? 0) + 1;
+    // Modules that failed, with how much else in them could be affected.
+    const compiled = await compiledStore.currentFor(pick.application_id);
+    const approvedIn = (m: string) => [...cases.values()].filter((c) => c.section === m && compiled.get(c.id)?.status === 'approved').length;
+    const modules = [...new Set(rows.map((r) => r.module).filter(Boolean))].map((m) => {
+      const n = approvedIn(m);
+      return { module: m, failed: rows.filter((r) => r.module === m).length, approvedTests: n, level: n >= 10 ? 'high' : n >= 3 ? 'medium' : 'low', groups: [...new Set(rows.filter((r) => r.module === m).map((r) => r.group))].length };
+    });
+    const analysed = rows.filter((r) => r.confidence != null);
+    res.json({
+      runs: runOpts,
+      run: { id: pick.id, code: code4(pick.seq), name: pick.name || pick.app_name, appId: pick.application_id, appName: pick.app_name, environment: pick.environment || pick.app_env, at: pick.started_at ?? pick.created_at, status: pick.status },
+      kpi: {
+        total: Object.values(counts).reduce((a: number, b) => a + Number(b), 0), passed: counts.pass ?? 0, failed: counts.fail ?? 0, blocked: (counts.blocked ?? 0) + (counts.needs_review ?? 0), skipped: counts.not_run ?? 0,
+        groups: groups.length, rootCauses: groups.filter((g) => g.probable).length, confidence: analysed.length ? Math.round(analysed.reduce((n, r) => n + r.confidence!, 0) / analysed.length) : null, analysed: rows.filter((r) => r.analysed).length,
+      },
+      failed: rows, groups, insights, modules, areaLabels: AREA_LABEL, ai: Boolean(deps.engine?.aiConfigured), model: deps.engine?.model ?? null,
+    });
+  });
+
+  app.get('/api/run-results/:rid/insight', need(), async (req, res) => {
+    const { tenantId, scenarioStore, compiledStore } = stores(res);
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    const [me0] = await failedResults(tenantId, 'rr.id = $2', [x.id]);
+    const f = { message: x.message ?? '', network: me0?.network ?? '' };
+    const sig = signature(f);
+    const cases = new Map((await scenarioStore.list(x.application_id)).map((c) => [c.id, c]));
+    const sameRun = (await failedResults(tenantId, 'rr.run_id = $2', [x.run_id])).filter((y) => signature({ message: y.message ?? '', network: y.network }).key === sig.key);
+    const modules = [...new Set(sameRun.map((y) => cases.get(y.case_id)?.section).filter(Boolean) as string[])];
+    const compiled = await compiledStore.currentFor(x.application_id);
+    const approvedInModules = [...cases.values()].filter((c) => modules.includes(c.section) && compiled.get(c.id)?.status === 'approved').length;
+    const ai = (me0?.ai ?? null) as AiAnalysis | null;
+    const prio = Math.max(...sameRun.map((y) => PRIO_RISK[cases.get(y.case_id)?.priority ?? 'medium'] ?? 1));
+    const risk = RISKS[Math.max(prio, ai?.risk ? RISKS.indexOf(ai.risk) : 0, sig.endpoint ? 2 : 0)]!;
+    // Earlier failures of this application that look like this one.
+    const codes = await runCodes(tenantId);
+    // Other runs only: failures in this run are the impact, not history.
+    const past = await failedResults(tenantId, `r.application_id = $2 AND rr.run_id <> $3 AND rr.created_at >= now() - interval '90 days'`, [x.application_id, x.run_id]);
+    const later = (await db.query(
+      `SELECT rr.scenario_external_id AS case_id, rr.status, rr.run_id, rr.created_at FROM run_results rr JOIN runs r ON r.id = rr.run_id WHERE rr.tenant_id = $1 AND r.application_id = $2 ORDER BY rr.created_at`, [tenantId, x.application_id])).rows as any[];
+    const nextResult = (caseIdV: string, after: Date) => later.find((l) => l.case_id === caseIdV && new Date(l.created_at) > after) ?? null;
+    const similar = past.map((y) => ({ y, match: similarity(f, { message: y.message ?? '', network: y.network }), same: signature({ message: y.message ?? '', network: y.network }).key === sig.key }))
+      .filter((s0) => s0.match >= 50 || s0.same).sort((a, b) => b.match - a.match || +new Date(b.y.created_at) - +new Date(a.y.created_at)).slice(0, 8)
+      .map(({ y, match, same }) => {
+        const n = nextResult(y.case_id, new Date(y.created_at));
+        return { resultId: y.id, runId: y.run_id, runCode: codes.get(y.run_id) ?? '', caseId: y.case_id, title: cases.get(y.case_id)?.title ?? y.case_id, at: y.created_at, match, sameGroup: same,
+          message: String(y.message ?? '').split('\n')[0]!.slice(0, 160), next: n ? { status: n.status, runCode: codes.get(n.run_id) ?? '' } : null };
+      });
+    const sameSig = past.filter((y) => signature({ message: y.message ?? '', network: y.network }).key === sig.key);
+    const after = nextResult(x.scenario_external_id, new Date(x.created_at));
+    const notified = (await db.query(`SELECT detail, created_by, created_at FROM failure_actions WHERE tenant_id = $1 AND result_id = $2 AND action = 'notify' ORDER BY created_at DESC LIMIT 1`, [tenantId, x.id])).rows[0] as any;
+    const defects = Number((await db.query(`SELECT count(*)::int AS n FROM defects WHERE tenant_id = $1 AND result_id = $2`, [tenantId, x.id])).rows[0]?.n ?? 0);
+    const team = (await db.query(`SELECT role, count(*)::int AS n FROM users WHERE tenant_id = $1 GROUP BY role`, [tenantId])).rows as any[];
+    const alerts = await new AlertStore(db, tenantId).get();
+    const c = cases.get(x.scenario_external_id);
+    res.json({
+      group: { id: sig.key, label: sig.label, errorType: sig.errorType, endpoint: sig.endpoint, area: areaOf(f, ai) },
+      impact: { affectedTests: sameRun.map((y) => y.case_id), modules, risk, approvedInModules, regressionImpact: approvedInModules >= 10 ? 'high' : approvedInModules >= 3 ? 'medium' : 'low' },
+      history: { occurrences: sameSig.length, runs: new Set(sameSig.map((y) => y.run_id)).size, cases: new Set(sameSig.map((y) => y.case_id)).size,
+        firstSeen: sameSig.length ? sameSig[sameSig.length - 1]!.created_at : null, lastSeen: sameSig.length ? sameSig[0]!.created_at : null },
+      similar,
+      actions: {
+        defects, regression: (c?.tags ?? []).includes('regression'),
+        rerun: after ? { status: after.status, runId: after.run_id, runCode: codes.get(after.run_id) ?? '' } : null,
+        notified: notified ? { to: notified.detail?.audiences ?? [], by: notified.created_by, at: notified.created_at } : null,
+      },
+      team: { qa: team.filter((t) => ['qa_lead', 'tester'].includes(t.role)).reduce((n, t) => n + t.n, 0), admins: team.filter((t) => ['owner', 'admin'].includes(t.role)).reduce((n, t) => n + t.n, 0),
+        alerts: alerts.emails.length, webhook: Boolean(alerts.webhookUrl), mail: Boolean(deps.alerter) },
+    });
+  });
+
+  // Tell people about one failure. Nothing else happens: no test changes, no run starts.
+  app.post('/api/run-results/:rid/notify', need(CAN_RUN), async (req, res) => {
+    const { tenantId, scenarioStore } = stores(res);
+    if (!deps.alerter) throw new ConflictError('Sending messages is not set up on this copy.');
+    const b = z.object({ audiences: z.array(z.enum(['qa', 'admins', 'alerts'])).min(1).max(3), note: z.string().trim().max(1000).default('') }).parse(req.body ?? {});
+    const x = await resultRow(res, uuid.parse(req.params.rid));
+    const [me0] = await failedResults(tenantId, 'rr.id = $2', [x.id]);
+    const roles = [...(b.audiences.includes('qa') ? ['qa_lead', 'tester'] : []), ...(b.audiences.includes('admins') ? ['owner', 'admin'] : [])];
+    const emails = roles.length ? ((await db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role = ANY($2::text[])`, [tenantId, roles])).rows as any[]).map((r) => r.email as string) : [];
+    const alerts = await new AlertStore(db, tenantId).get();
+    if (b.audiences.includes('alerts')) emails.push(...alerts.emails);
+    const webhook = b.audiences.includes('alerts') && Boolean(alerts.webhookUrl);
+    if (!emails.length && !webhook) throw new ConflictError('Nobody to send to: those groups have no one in them. Add people under Team & Access or alert addresses on the application.');
+    const c = await scenarioStore.get(x.application_id, x.scenario_external_id);
+    const r = await runHead(tenantId, x.run_id);
+    const ai = (me0?.ai ?? null) as AiAnalysis | null;
+    const input = await analysisInput(res, x, [{ kind: 'network', detail: me0?.network ?? '' }, { kind: 'console', detail: me0?.console ?? '' }]);
+    const link = `${deps.alerter.publicUrl.replace(/\/$/, '')}/#/run/${x.run_id}`;
+    const lines = [
+      `${me(res).email} wants you to look at a failed test in ${r.app_name} (${r.env}).`,
+      `${x.scenario_external_id}: ${c?.title ?? ''} — ${x.status === 'fail' ? 'failed' : 'blocked'} in ${code4(r.seq)}.`,
+      ...(b.note ? [`Note: ${b.note}`] : []),
+      'Confirmed from the evidence:', ...confirmedFacts(input).slice(0, 6).map((f0) => `- ${f0.text}`),
+      ...(ai ? [`Probable root cause (AI, not confirmed): ${ai.probableCause.summary}`] : []),
+      ...(deps.alerter.publicUrl ? [`Open the run (sign in first): ${link}`] : []),
+    ];
+    const out = await deps.alerter.notify(tenantId, { emails, webhook }, `Deemona QA: ${x.scenario_external_id} ${x.status === 'fail' ? 'failed' : 'is blocked'} in ${r.app_name}`, lines);
+    await db.query(`INSERT INTO failure_actions (tenant_id, result_id, action, detail, created_by) VALUES ($1,$2,'notify',$3,$4)`, [tenantId, x.id, JSON.stringify({ audiences: b.audiences, sent: out.sent.length, problems: out.problems }), me(res).email]);
+    res.json(out);
+  });
+
+  app.get('/api/failure-trends', need(), async (req, res) => {
+    const { tenantId, registry } = stores(res);
+    const q = z.object({ app: uuid.optional().or(z.literal('')), days: z.coerce.number().int().min(7).max(90).default(30), offset: z.coerce.number().int().min(-840).max(840).default(0) }).parse(req.query);
+    if (q.app) await registry.getApplication(q.app);
+    const rows = await failedResults(tenantId, `($2::uuid IS NULL OR r.application_id = $2::uuid) AND rr.created_at >= now() - make_interval(days => $3)`, [q.app || null, q.days]);
+    const codes = await runCodes(tenantId);
+    const dayOf = (d: Date) => new Date(d.getTime() + q.offset * 60_000).toISOString().slice(0, 10);
+    const today = new Date(Date.now() + q.offset * 60_000);
+    const days: string[] = [];
+    for (let i = q.days - 1; i >= 0; i--) days.push(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i)).toISOString().slice(0, 10));
+    const byDay = new Map(days.map((d) => [d, {} as Record<string, number>]));
+    const groups = new Map<string, { label: string; area: string; n: number; runs: Set<string>; cases: Set<string>; last: Date; lastRun: string }>();
+    for (const x of rows) {
+      const f = { message: x.message ?? '', network: x.network };
+      const area = areaOf(f, x.ai);
+      const d = byDay.get(dayOf(new Date(x.created_at)));
+      if (d) d[area] = (d[area] ?? 0) + 1;
+      const sig = signature(f);
+      const g = groups.get(sig.key) ?? { label: sig.label, area, n: 0, runs: new Set(), cases: new Set(), last: new Date(0), lastRun: '' };
+      g.n++; g.runs.add(x.run_id); g.cases.add(x.case_id);
+      if (new Date(x.created_at) > g.last) { g.last = new Date(x.created_at); g.lastRun = codes.get(x.run_id) ?? ''; }
+      groups.set(sig.key, g);
+    }
+    res.json({
+      days: [...byDay].map(([day, v]) => ({ day, ...v })), areas: AREAS, areaLabels: AREA_LABEL, total: rows.length,
+      recurring: [...groups].map(([id, g]) => ({ id, label: g.label, area: g.area, occurrences: g.n, runs: g.runs.size, cases: g.cases.size, lastSeen: g.last.toISOString(), lastRun: g.lastRun }))
+        .sort((a, b) => b.runs - a.runs || b.occurrences - a.occurrences).slice(0, 15),
+    });
   });
 
   // ---- defects ----

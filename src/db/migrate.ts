@@ -515,6 +515,22 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX defects_run ON defects (tenant_id, run_id);
     `,
   },
+  {
+    id: '018_failure_actions',
+    sql: `
+      -- What people did about a failure: who was told, what was re-run. The AI never acts on its own.
+      CREATE TABLE failure_actions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        result_id uuid NOT NULL REFERENCES run_results(id) ON DELETE CASCADE,
+        action text NOT NULL CHECK (action IN ('notify','rerun')),
+        detail jsonb NOT NULL DEFAULT '{}',
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX failure_actions_result ON failure_actions (result_id);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

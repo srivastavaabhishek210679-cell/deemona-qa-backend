@@ -64,6 +64,9 @@ export interface AlerterOptions {
 export class Alerter {
   constructor(private readonly o: AlerterOptions) {}
 
+  /** The dashboard's address, for links in messages. */
+  get publicUrl(): string { return this.o.publicUrl; }
+
   /** Checks a web address the person typed for the alert webhook. Returns a problem, or null. */
   checkWebhook(url: string): string | null {
     let u: URL;
@@ -127,6 +130,12 @@ export class Alerter {
     const s = await new AlertStore(this.o.db, tenantId).get();
     if (!s.emails.length && !s.webhookUrl) return { sent: [], problems: ['Add an email address or a webhook first, and save.'] };
     return this.deliver(tenantId, s, 'Deemona QA: test alert', [`This is a test alert, sent by ${by}. If you can read it, failure alerts will reach you here.`]);
+  }
+
+  /** A message a person chose to send, e.g. about one failure, to the people they picked. */
+  async notify(tenantId: string, to: { emails: string[]; webhook: boolean }, subject: string, lines: string[]): Promise<{ sent: string[]; problems: string[] }> {
+    const s = await new AlertStore(this.o.db, tenantId).get();
+    return this.deliver(tenantId, { ...s, emails: [...new Set(to.emails)].slice(0, 50), webhookUrl: to.webhook ? s.webhookUrl : null }, subject, lines);
   }
 
   private async deliver(tenantId: string, s: AlertSettings, subject: string, lines: string[]): Promise<{ sent: string[]; problems: string[] }> {

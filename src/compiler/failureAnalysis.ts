@@ -28,12 +28,24 @@ export interface AiAnalysis {
   recommendations: string[];
   regressionSuggestions: string[];
   defect: { title: string; description: string; severity: 'S1' | 'S2' | 'S3' | 'S4' };
+  /** Where the problem most likely is. */
+  area?: 'configuration' | 'api_service' | 'test_data' | 'ui_validation' | 'environment' | 'test_logic' | 'other';
+  /** 0 to 100. */
+  confidencePct?: number;
+  contributingFactors?: string[];
+  /** Concrete corrective steps for the team, in order. */
+  recommendedFix?: string[];
+  risk?: 'low' | 'medium' | 'high' | 'critical';
+  /** Who should hear about it. */
+  notify?: ('development' | 'qa' | 'release')[];
 }
 
 /** The error type in plain words, from the message the runner recorded. */
 export function errorType(message: string): string {
   // An expect() that waited and gave up is an assertion failure, not a timeout of the page.
   if (/expect\(|toBeVisible|toHaveText|toHaveURL|toContainText|Expected|Received/i.test(message)) return 'Assertion failure';
+  // An action that gave up waiting for an element did not find it.
+  if (/Timeout \d+ms exceeded/i.test(message) && /waiting for (locator|getBy)/i.test(message)) return 'Element not found';
   if (/Timeout \d+ms exceeded|timed out/i.test(message)) return 'Timeout';
   if (/strict mode violation/i.test(message)) return 'More than one element matched';
   if (/no element|not found|waiting for (locator|getBy)/i.test(message)) return 'Element not found';
@@ -63,6 +75,7 @@ export function confirmedFacts(i: AnalysisInput): Fact[] {
   return facts;
 }
 
+const AREA_KEYS = ['configuration', 'api_service', 'test_data', 'ui_validation', 'environment', 'test_logic', 'other'];
 const CATS = ['application_defect', 'test_issue', 'environment', 'test_data', 'unknown'] as const;
 const CONF = ['low', 'medium', 'high'] as const;
 const SEV = ['S1', 'S2', 'S3', 'S4'] as const;
@@ -80,9 +93,12 @@ export async function analyseFailure(llm: LlmClient, i: AnalysisInput, facts: Fa
         `Failed or refused network requests:\n${i.network.slice(0, 2000) || 'none'}\n\nPage console errors:\n${i.console.slice(0, 1500) || 'none'}\n\n` +
         `Page structure at the failure (excerpt):\n${(i.notes.find((n) => n.startsWith('aria:')) ?? 'not captured').slice(0, 3000)}\n\nTest code:\n${i.code.slice(0, 4000)}\n\n` +
         'Return JSON: {"probableCause":{"summary":"one or two sentences","category":"application_defect|test_issue|environment|test_data|unknown","confidence":"low|medium|high","reasoning":"why, citing the facts"},' +
+        '"area":"configuration|api_service|test_data|ui_validation|environment|test_logic|other","confidencePct":0-100,"contributingFactors":["up to 4 short facts or likely factors"],' +
+        '"recommendedFix":["up to 4 corrective actions for the development or QA team"],"risk":"low|medium|high|critical","notify":["development","qa","release"],' +
         '"recommendations":["up to 4 concrete diagnostic steps"],"regressionSuggestions":["up to 3 tests worth adding or tightening, in words"],' +
         '"defect":{"title":"short defect title","description":"steps to reproduce, expected, actual","severity":"S1|S2|S3|S4"}}\n' +
-        'Call it a probable cause, not a certainty, unless the facts prove it. If the evidence points to the test itself (a changed locator, a wrong wait), say test_issue. Do not invent facts.',
+        'Call it a probable cause, not a certainty, unless the facts prove it. If the evidence points to the test itself (a changed locator, a wrong wait), say test_issue. Do not invent facts. ' +
+        'Never recommend weakening or removing an assertion, a sign-in step or a security check to make the test pass.',
     }],
   });
   const raw = res.text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
@@ -107,6 +123,12 @@ export async function analyseFailure(llm: LlmClient, i: AnalysisInput, facts: Fa
         description: str(d.description, 3000, i.message.slice(0, 1000)),
         severity: SEV.includes(d.severity) ? d.severity : 'S3',
       },
+      area: AREA_KEYS.includes(o?.area) ? o.area : undefined,
+      confidencePct: typeof o?.confidencePct === 'number' && o.confidencePct >= 0 && o.confidencePct <= 100 ? Math.round(o.confidencePct) : undefined,
+      contributingFactors: list(o?.contributingFactors, 4),
+      recommendedFix: list(o?.recommendedFix, 4),
+      risk: ['low', 'medium', 'high', 'critical'].includes(o?.risk) ? o.risk : undefined,
+      notify: (Array.isArray(o?.notify) ? o.notify : []).filter((x: unknown) => x === 'development' || x === 'qa' || x === 'release').slice(0, 3),
     },
     inputTokens: res.inputTokens,
     outputTokens: res.outputTokens,
