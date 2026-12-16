@@ -855,6 +855,119 @@ export const migrations: { id: string; sql: string }[] = [
       CREATE INDEX idx_schedule_runs_schedule ON schedule_runs (schedule_id, due_at DESC);
     `,
   },
+  {
+    id: '025_notifications',
+    sql: `
+      -- The notification feed. One row per thing worth telling people. A repeat inside the de-duplication window
+      -- is folded into the same row (occurrences goes up) instead of making a new one.
+      CREATE TABLE notifications (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        last_seen_at timestamptz NOT NULL DEFAULT now(),
+        kind text NOT NULL,
+        level text NOT NULL CHECK (level IN ('success','info','failure','warning','action')),
+        severity text NOT NULL DEFAULT 'low' CHECK (severity IN ('critical','high','medium','low')),
+        title text NOT NULL,
+        body text NOT NULL DEFAULT '',
+        application_id uuid REFERENCES applications(id) ON DELETE CASCADE,
+        run_id uuid,
+        ref text NOT NULL DEFAULT '',
+        link text NOT NULL DEFAULT '',
+        rule_id uuid,
+        dedupe_key text NOT NULL DEFAULT '',
+        occurrences integer NOT NULL DEFAULT 1,
+        resolved_at timestamptz,
+        resolved_by text
+      );
+      CREATE INDEX idx_notifications_tenant ON notifications (tenant_id, last_seen_at DESC);
+      CREATE INDEX idx_notifications_dedupe ON notifications (tenant_id, dedupe_key, last_seen_at DESC) WHERE dedupe_key <> '';
+
+      -- Read marks are per person.
+      CREATE TABLE notification_reads (
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        notification_id uuid NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+        read_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (user_id, notification_id)
+      );
+
+      CREATE TABLE alert_rules (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        kind text NOT NULL CHECK (kind IN ('run_failed','high_failure_rate','run_delay','new_defect','env_unavailable','scheduled_missed')),
+        name text NOT NULL,
+        params jsonb NOT NULL DEFAULT '{}',
+        severity text NOT NULL CHECK (severity IN ('critical','high','medium','low')),
+        enabled boolean NOT NULL DEFAULT true,
+        channels jsonb NOT NULL DEFAULT '{}',
+        app_ids uuid[],
+        created_by text NOT NULL DEFAULT '',
+        updated_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX idx_alert_rules_tenant ON alert_rules (tenant_id, kind);
+
+      -- What was sent, to which channel, and what happened. Queued rows wait for their group window or the daily digest.
+      CREATE TABLE notification_deliveries (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        notification_id uuid REFERENCES notifications(id) ON DELETE CASCADE,
+        channel text NOT NULL CHECK (channel IN ('email','slack','teams','webhook','sms')),
+        target text NOT NULL DEFAULT '',
+        recipients jsonb NOT NULL DEFAULT '[]',
+        mode text NOT NULL CHECK (mode IN ('immediate','group','digest','manual','summary')),
+        status text NOT NULL CHECK (status IN ('queued','sent','failed','deduplicated')),
+        error text NOT NULL DEFAULT '',
+        batch_id uuid,
+        attempts integer NOT NULL DEFAULT 0,
+        due_at timestamptz NOT NULL DEFAULT now(),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        sent_at timestamptz,
+        subject text NOT NULL DEFAULT ''
+      );
+      CREATE INDEX idx_deliveries_tenant ON notification_deliveries (tenant_id, created_at DESC);
+      CREATE INDEX idx_deliveries_queue ON notification_deliveries (status, mode, due_at) WHERE status = 'queued';
+
+      CREATE TABLE notification_settings (
+        tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        routing jsonb NOT NULL DEFAULT '{}',
+        dedupe_minutes integer NOT NULL DEFAULT 30 CHECK (dedupe_minutes BETWEEN 0 AND 1440),
+        digest jsonb NOT NULL DEFAULT '{}',
+        weekly jsonb NOT NULL DEFAULT '{}',
+        updated_by text NOT NULL DEFAULT '',
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE notification_prefs (
+        user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        prefs jsonb NOT NULL DEFAULT '{}',
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- A weekly summary or a daily digest is claimed here first, so a restart or a second server never sends it twice.
+      CREATE TABLE notification_periods (
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        kind text NOT NULL,
+        period text NOT NULL,
+        sent_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (tenant_id, kind, period)
+      );
+
+      -- Whether each environment answered its last health check.
+      CREATE TABLE environment_health (
+        environment_id uuid PRIMARY KEY REFERENCES app_environments(id) ON DELETE CASCADE,
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        status text NOT NULL DEFAULT 'up' CHECK (status IN ('up','down')),
+        consecutive_failures integer NOT NULL DEFAULT 0,
+        last_checked_at timestamptz,
+        last_change_at timestamptz,
+        last_error text NOT NULL DEFAULT '',
+        http_status integer
+      );
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

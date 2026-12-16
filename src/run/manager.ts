@@ -84,6 +84,8 @@ export interface RunManagerOptions {
   maxQueuePerTenant?: number;
   /** Called after every run that ran (finished, failed or cancelled). Errors here are ignored. */
   onFinished?: (run: ManagedRun) => void | Promise<void>;
+  /** Called when a run begins. Errors here are ignored. */
+  onStarted?: (run: ManagedRun) => void | Promise<void>;
 }
 
 let counter = 0;
@@ -199,6 +201,7 @@ export class RunManager {
     this.current = run;
     run.state = 'running';
     run.startedAt = new Date().toISOString();
+    if (this.opts.onStarted) void Promise.resolve().then(() => this.opts.onStarted!(run)).catch(() => undefined);
     const started: Promise<RunOutcome | string> = run.work
       ? run.work({
           signal: run.abort.signal,

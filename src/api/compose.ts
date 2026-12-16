@@ -18,6 +18,7 @@ import { Alerter } from '../run/alerts.js';
 import { realEngineParts, type Engine } from '../run/jobs.js';
 import { RunManager, type ManagedRun, type StartRun } from '../run/manager.js';
 import { runApplication } from '../run/pipeline.js';
+import { NotificationService } from '../notify/service.js';
 import { ScheduleNotifier } from '../run/scheduleNotify.js';
 import { Scheduler, runSummaryLine } from '../run/scheduler.js';
 import { noteSchedule } from '../run/scheduleStore.js';
@@ -109,13 +110,16 @@ export function composeDashboard(o: ComposeOptions) {
     publicUrl, blockPrivate: blockPrivateTargets,
     jiraOAuth: config.QA_JIRA_CLIENT_ID && config.QA_JIRA_CLIENT_SECRET ? { clientId: config.QA_JIRA_CLIENT_ID, clientSecret: config.QA_JIRA_CLIENT_SECRET, redirectUri: `${publicUrl.replace(/\/$/, '')}/api/integrations/oauth/jira/callback` } : null,
   });
+  const notifier = new NotificationService({ db: o.db, alerter, integrations, publicUrl, emailIsReal: mailer.kind !== 'console', blockPrivateTargets });
   const manager = new RunManager(startRun, {
+    onStarted: (run) => notifier.runStarted(run),
     onFinished: async (run: ManagedRun) => {
       // Tests the AI just wrote wait for review: tell the people who approve, if they want to know.
       if ((run.kind === 'compile' || run.kind === 'repair') && run.state === 'finished') {
         const n = Number(((await o.db.query(`SELECT count(*)::int AS n FROM compiled_tests c WHERE c.tenant_id = $1 AND c.application_id = $2 AND c.status = 'pending_review' AND c.created_at >= now() - interval '1 day'`, [run.tenantId, run.applicationId]).catch(() => ({ rows: [] }))).rows[0] as any)?.n ?? 0);
         if (n) {
           const to = ((await o.db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role IN ('owner','admin','qa_manager','qa_lead') AND disabled_at IS NULL AND password_hash IS NOT NULL`, [run.tenantId])).rows as any[]).map((r) => r.email as string);
+          await notifier.emit(run.tenantId, { kind: 'approval_needed', level: 'action', severity: 'medium', title: 'Tests Waiting for Review', body: `${n} test${n === 1 ? '' : 's'} of ${run.applicationName} wait for a person to read and approve ${n === 1 ? 'it' : 'them'} before ${n === 1 ? 'it runs' : 'they run'}.`, applicationId: run.applicationId, link: '/#/applications', dedupeKey: `approval:${run.applicationId}` }).catch(() => undefined);
           await alerter.event(run.tenantId, 'approval', `Deemona QA: ${n} test${n === 1 ? '' : 's'} of ${run.applicationName} wait for review`, [`${n} test${n === 1 ? '' : 's'} written for ${run.applicationName} wait for a person to read and approve ${n === 1 ? 'it' : 'them'} before ${n === 1 ? 'it runs' : 'they run'}.`, `Open the application in Deemona QA and review the tests marked Pending review.`], to);
         }
       }
@@ -127,17 +131,19 @@ export function composeDashboard(o: ComposeOptions) {
         const held = await scheduler.afterRun(run).catch(() => ({ holdAlerts: false }));
         if (held.holdAlerts) return;
       }
-      await alerter.afterRun(run);
+      await notifier.runFinished(run);
       if (run.runId) await integrations.afterRun(run.tenantId, { runId: run.runId, applicationId: run.applicationId, applicationName: run.applicationName, name: run.meta?.name }).catch((e) => console.error('Integrations after run:', e instanceof Error ? e.message : e));
     },
   });
-  const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL, notifier: new ScheduleNotifier(o.db, alerter), publicUrl });
+  const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL, notifier: new ScheduleNotifier(o.db, alerter, notifier), publicUrl });
+  notifier.attachManager(manager);
   const reportScheduler = new ReportScheduler(o.db, mailer, publicUrl);
   const retention = new RetentionScheduler(o.db);
 
   // The Test Recorder runs an invisible browser here and shows it in the page, so it also works on a hosted copy.
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
   const app = createDashboard({
+    notifier,
     integrations,
     scheduler,
     db: o.db,
@@ -157,5 +163,5 @@ export function composeDashboard(o: ComposeOptions) {
     reportMailer: mailer,
     publicUrl,
   });
-  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler, retention, integrations };
+  return { app, auth, mailer, publicUrl, manager, notifier, scheduler, liveRecorder, reportScheduler, retention, integrations };
 }

@@ -214,6 +214,33 @@ export class Alerter {
     return this.deliver(tenantId, s, 'Deemona QA: test alert', [`This is a test alert, sent by ${by}. If you can read it, failure alerts will reach you here.`]);
   }
 
+  /** What is set up to send to: used by the notification screens. */
+  async configured(tenantId: string): Promise<{ emails: string[]; slack: boolean; teams: boolean; webhook: boolean; lastSentAt: Date | null; lastError: string | null }> {
+    const a = await this.store(tenantId).get();
+    return { emails: a.emails, slack: Boolean(a.slackUrl), teams: Boolean(a.teamsUrl), webhook: Boolean(a.webhookUrl), lastSentAt: a.lastSentAt, lastError: a.lastError };
+  }
+
+  /**
+   * Sends one message to chosen channels and says how each went. Email goes to the addresses given; Slack, Teams and
+   * the webhook use the saved addresses. A channel that is not set up is left out of the answer.
+   */
+  async dispatch(tenantId: string, want: { emails?: string[]; slack?: boolean; teams?: boolean; webhook?: boolean }, subject: string, lines: string[]): Promise<{ channel: 'email' | 'slack' | 'teams' | 'webhook'; ok: boolean; error: string; recipients?: string[] }[]> {
+    const s = await this.store(tenantId).get();
+    const none = { ...s, emails: [], slackUrl: null, teamsUrl: null, webhookUrl: null };
+    const out: { channel: 'email' | 'slack' | 'teams' | 'webhook'; ok: boolean; error: string; recipients?: string[] }[] = [];
+    const one = async (channel: 'email' | 'slack' | 'teams' | 'webhook', st: AlertSettings, recipients?: string[]) => {
+      const r = await this.deliver(tenantId, st, subject, lines, true);
+      out.push({ channel, ok: r.problems.length === 0 && r.sent.length > 0, error: r.problems.join(' ').slice(0, 300), recipients });
+    };
+    if (want.emails?.length) await one('email', { ...none, emails: [...new Set(want.emails)].slice(0, 100) }, want.emails);
+    if (want.slack && s.slackUrl) await one('slack', { ...none, slackUrl: s.slackUrl });
+    if (want.teams && s.teamsUrl) await one('teams', { ...none, teamsUrl: s.teamsUrl });
+    if (want.webhook && s.webhookUrl) await one('webhook', { ...none, webhookUrl: s.webhookUrl });
+    const failed = out.filter((x) => !x.ok);
+    await this.store(tenantId).recordDelivery(failed.length ? failed.map((x) => `${x.channel}: ${x.error}`).join(' ').slice(0, 300) : out.length ? null : (s.lastError ?? null)).catch(() => undefined);
+    return out;
+  }
+
   /** A message a person chose to send, e.g. about one failure, to the people they picked. */
   async notify(tenantId: string, to: { emails: string[]; webhook: boolean }, subject: string, lines: string[]): Promise<{ sent: string[]; problems: string[] }> {
     const s = await this.store(tenantId).get();

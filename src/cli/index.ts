@@ -437,7 +437,7 @@ export function buildProgram(svc: CliServices): Command {
     .action(async (o) => {
       const { composeDashboard } = await import('../api/compose.js');
       const port: number = o.port;
-      const { app: dash, mailer, publicUrl, scheduler, reportScheduler, retention } = composeDashboard({ db, vault, config, dataDir, port, inbox, browserOpts });
+      const { app: dash, mailer, publicUrl, scheduler, notifier, reportScheduler, retention } = composeDashboard({ db, vault, config, dataDir, port, inbox, browserOpts });
       // Only this computer can reach it.
       const server = dash.listen(port, config.QA_HOST ?? '127.0.0.1');
       await new Promise<void>((resolve, reject) => {
@@ -449,6 +449,7 @@ export function buildProgram(svc: CliServices): Command {
       if (mailer.kind === 'console') out('Email is not set up (RESEND_API_KEY and QA_MAIL_FROM), so sign-up and reset links will be printed in this window instead of emailed.');
       if (publicUrl !== url) out(`Emailed links will point to ${publicUrl}.`);
       scheduler.start();
+  notifier.start();
       reportScheduler.start();
       retention.start();
       out('Scheduled runs start by themselves while this window stays open and the computer is awake.');
@@ -459,7 +460,8 @@ export function buildProgram(svc: CliServices): Command {
         try { spawn(cmd as string, args as string[], { stdio: 'ignore', detached: true }).unref(); } catch { /* the address is printed above */ }
       }
       await new Promise<void>((resolve) => {
-        const stop = () => { scheduler.stop(); reportScheduler.stop(); retention.stop(); server.close(); resolve(); };
+        const stop = () => { scheduler.stop();
+    notifier.stop(); reportScheduler.stop(); retention.stop(); server.close(); resolve(); };
         process.once('SIGINT', stop);
         process.once('SIGTERM', stop);
       });

@@ -280,6 +280,22 @@ export class IntegrationService {
     await this.emit(t, fails.length ? 'run.failed' : 'run.passed', { run: run.runId, application: run.applicationName, passed: passes.length, failed: fails.length, total: rows.length, report });
   }
 
+  /** Whether any SMS tool (Twilio) is connected. */
+  async smsConnected(t: string): Promise<boolean> { return (await this.active(t, 'sms')).length > 0; }
+
+  /** Sends a text message through every connected SMS tool. configured is false when none is connected. */
+  async sms(t: string, text: string): Promise<{ configured: boolean; ok: boolean; error: string; count: number }> {
+    const rows = await this.active(t, 'sms');
+    if (!rows.length) return { configured: false, ok: false, error: '', count: 0 };
+    let count = 0;
+    const errors: string[] = [];
+    for (const row of rows) {
+      try { count += await P.sendSms(this.ctx(t, row.id, 'system'), await this.conn(t, row), text); await this.synced(t, row.id); }
+      catch (e) { await this.failed(t, row.id, e); errors.push(P.redact(e instanceof Error ? e.message : String(e))); }
+    }
+    return { configured: true, ok: count > 0 && !errors.length, error: errors.join(' ').slice(0, 300), count };
+  }
+
   /** Reads the status of linked issues back; a done issue closes its open defect. */
   async syncStatuses(t?: string): Promise<number> {
     const tenants = t ? [t] : ((await this.db.query(`SELECT DISTINCT tenant_id FROM integrations WHERE status = 'connected'`)).rows as any[]).map((r) => r.tenant_id as string);

@@ -225,3 +225,14 @@ It creates the tables, copies every row (cases, approved tests, runs, evidence, 
 ## Scheduled testing
 
 Schedules run daily, hourly, weekly, monthly or every N days, or are started by CI (`POST /api/ci/schedules/:id/trigger`, with an `Idempotency-Key`), by a release (`POST /api/ci/releases`) or by hand. Every start first claims a row in `schedule_runs` (unique per schedule and slot), so a repeated trigger, a second server or a restart never starts a run twice. A run lost in a restart is marked interrupted and is not started again. Production needs an owner or admin to allow it on the schedule, by typing the application name; CI tokens also need "allow production".
+
+## Notifications and alerts
+
+Every run, failure, defect, approval, schedule and environment event is recorded in a per-workspace feed, and sent to channels by **alert rules** (test run failed, high failure rate, run delay, new defect, environment unavailable, scheduled run missed). Each rule has a severity, thresholds, channels (email, Slack, Teams, webhook, SMS) and an optional application scope.
+
+- **Severity routing:** critical and high go out at once, medium is grouped (default 15 minutes), low goes in the daily digest. Editable under Digest & Reports.
+- **De-duplication:** repeats of the same alert inside the window (default 30 minutes) fold into one notification with a ×N count.
+- **Delivery history:** every send is recorded; failed sends retry up to three times, and can be retried by hand.
+- **Environment checks** run only when an "environment unavailable" rule is on. A hosted copy skips private addresses.
+- Read state, preferences and the unread count are per person, and people only see applications they can access.
+- A weekly QA summary is sent once per week at the configured time.

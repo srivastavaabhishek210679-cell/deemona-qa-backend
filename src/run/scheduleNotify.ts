@@ -1,4 +1,5 @@
 import type { Db } from '../db/index.js';
+import type { NotificationService } from '../notify/service.js';
 import type { Alerter } from './alerts.js';
 import type { ScheduleRow } from './scheduleStore.js';
 
@@ -8,7 +9,7 @@ import type { ScheduleRow } from './scheduleStore.js';
  * watching when a schedule silently stops working.
  */
 export class ScheduleNotifier {
-  constructor(private readonly db: Db, private readonly alerter: Alerter) {}
+  constructor(private readonly db: Db, private readonly alerter: Alerter, private readonly feed?: NotificationService) {}
 
   /** The people who should hear about this schedule. */
   async recipients(s: Pick<ScheduleRow, 'tenantId' | 'notify' | 'createdBy' | 'updatedBy'>): Promise<string[]> {
@@ -31,11 +32,22 @@ export class ScheduleNotifier {
   }
 
   async missed(s: ScheduleRow, appName: string, note: string): Promise<void> {
+    if (this.feed) {
+      // The feed always records it; the schedule's own team is told when it asked to be; the workspace rule decides the shared channels.
+      await this.feed.emit(s.tenantId, { kind: 'scheduled_missed', level: 'warning', severity: 'medium', ruleKind: 'scheduled_missed', title: 'Scheduled Run Missed', applicationId: s.applicationId, link: '/#/schedules',
+        body: `"${s.name}" of ${appName} was due and did not start. ${note}`, dedupeKey: `sched_missed:${s.id}`, directEmails: s.notify.missed ? await this.recipients(s) : [] }).catch(() => undefined);
+      return;
+    }
     if (!s.notify.missed) return;
     await this.send(s, true, `Deemona QA: the schedule "${s.name}" did not run`, [`The scheduled run "${s.name}" of ${appName} was due and did not start.`, note, 'Open Scheduled Testing to see why and to run it now.']);
   }
 
   async repeated(s: ScheduleRow, appName: string, n: number, link: string): Promise<void> {
+    if (this.feed) {
+      await this.feed.emit(s.tenantId, { kind: 'schedule_repeated', level: 'failure', severity: 'high', ruleKind: 'run_failed', facts: { failed: 1 }, title: `"${s.name}" has failed ${n} times in a row`, applicationId: s.applicationId, link: link || '/#/schedules',
+        body: `The scheduled run "${s.name}" of ${appName} has failed its last ${n} runs. Someone should look at it before the next release.`, dedupeKey: `sched_repeat:${s.id}`, directEmails: s.notify.repeated ? await this.recipients(s) : [] }).catch(() => undefined);
+      return;
+    }
     if (!s.notify.repeated) return;
     await this.send(s, true, `Deemona QA: "${s.name}" has failed ${n} times in a row`, [`The scheduled run "${s.name}" of ${appName} has failed its last ${n} runs.`, 'Someone should look at it before it keeps failing quietly.', ...(link ? [`Latest report (sign in to open): ${link}`] : [])]);
   }

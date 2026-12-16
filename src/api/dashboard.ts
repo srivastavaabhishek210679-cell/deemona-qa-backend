@@ -46,6 +46,8 @@ import { allowedApps, loadPolicy, mayRunIn, mfaRequiredFor, type Policy } from '
 import { audit } from '../access/audit.js';
 import { registerAccessRoutes } from './access.js';
 import { registerSettingsRoutes } from './settings.js';
+import { NotificationService } from '../notify/service.js';
+import { registerNotificationRoutes } from './notifications.js';
 import { registerScheduleRoutes } from './schedules.js';
 import type { Scheduler } from '../run/scheduler.js';
 import { matchSuite, registerSetupRoutes } from './appSetup.js';
@@ -95,6 +97,7 @@ export interface DashboardDeps {
   /** Outside tools: issues, results, messages, events. */
   integrations?: IntegrationService;
   scheduler?: Scheduler;
+  notifier?: NotificationService;
 }
 
 const uuid = z.string().uuid();
@@ -440,6 +443,7 @@ export function createDashboard(deps: DashboardDeps) {
     if (!deps.alerter) return;
     const to = ((await db.query(`SELECT email FROM users WHERE tenant_id = $1 AND role = ANY($2::text[]) AND disabled_at IS NULL AND password_hash IS NOT NULL`, [tenantId, roles])).rows as any[]).map((r) => r.email as string);
     await deps.alerter.event(tenantId, 'approval', subject, lines, to);
+    if (deps.notifier) await deps.notifier.emit(tenantId, { kind: 'approval_needed', level: 'action', severity: 'medium', title: subject.replace(/^Deemona QA: /, ''), body: lines.join(' '), link: '/#/approvals' }).catch(() => undefined);
   };
 
   const appId = (req: Request) => uuid.parse(req.params.id);
@@ -2129,6 +2133,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ state: run.status, runId: run.id, name: run.name, counts, passed: (counts.fail ?? 0) === 0 && (counts.blocked ?? 0) === 0, report: deps.publicUrl ? `${deps.publicUrl.replace(/\/$/, '')}/report/${run.id}` : null });
   });
 
+  if (deps.notifier) registerNotificationRoutes(app, { db, need, me, scope, svc: deps.notifier });
   registerScheduleRoutes(app, { db, need, me, scope, policyOf, registry: (res) => stores(res).registry, scheduler: deps.scheduler, ciAuth, publicUrl: deps.publicUrl ?? '', maxParallel });
   registerSetupRoutes(app, { db, need, me, scope, registry: (res) => stores(res).registry, blockPrivateTargets: deps.blockPrivateTargets, fetchImpl: deps.fetchImpl });
   registerSettingsRoutes(app, { db, need, me, scope, engine: deps.engine, blockPrivateTargets: deps.blockPrivateTargets, publicAlerts, emailIsReal: deps.mailKind !== 'console' });
@@ -2764,7 +2769,10 @@ export function createDashboard(deps: DashboardDeps) {
         [tenantId, x.application_id, x.run_id, x.id, x.scenario_external_id, n, b.title, b.description, b.severity, b.source, me(res).email])).rows[0];
     });
     const appName = ((await db.query(`SELECT name FROM applications WHERE id = $1`, [x.application_id])).rows[0] as any)?.name ?? '';
-    void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(d!.number).padStart(4, '0')} raised in ${appName}`, [
+    const defSev = ({ S1: 'critical', S2: 'high', S3: 'medium', S4: 'low' } as const)[b.severity as 'S1'];
+    const defRef = `DEF-${String(d!.number).padStart(4, '0')}`;
+    if (deps.notifier) void deps.notifier.emit(tenantId, { kind: 'defect_created', level: 'action', severity: defSev, ruleKind: 'new_defect', facts: { defectSeverity: defSev }, title: `Defect Created – ${defRef}`, body: `${me(res).email} raised ${b.severity} defect ${defRef} in ${appName}: ${b.title}`, applicationId: x.application_id, runId: x.run_id, ref: defRef, link: `/#/run/${x.run_id}` }).catch(() => undefined);
+    else void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(d!.number).padStart(4, '0')} raised in ${appName}`, [
       `${me(res).email} raised ${b.severity} defect DEF-${String(d!.number).padStart(4, '0')}: ${b.title}`, `Case ${x.scenario_external_id}.`,
       ...(deps.alerter?.publicUrl ? [`Open the run (sign in first): ${deps.alerter.publicUrl.replace(/\/$/, '')}/#/run/${x.run_id}`] : []),
     ]);
@@ -2782,7 +2790,8 @@ export function createDashboard(deps: DashboardDeps) {
     const r = await db.query(`UPDATE defects SET status = COALESCE($3, status), severity = COALESCE($4, severity), title = COALESCE($5, title), updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING id, number, title, status, severity`, [tenantId, uuid.parse(req.params.id), b.status ?? null, b.severity ?? null, b.title ?? null]);
     if (!r.rows.length) throw new NotFoundError('Defect not found.');
     const dd = r.rows[0] as any;
-    if (b.status || b.severity) void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(dd.number).padStart(4, '0')} updated`, [`${me(res).email} changed DEF-${String(dd.number).padStart(4, '0')} (${dd.title}): status ${dd.status.replace('_', ' ')}, severity ${dd.severity}.`]);
+    if ((b.status || b.severity) && deps.notifier) void deps.notifier.emit(tenantId, { kind: 'defect_updated', level: 'info', title: `Defect Updated – DEF-${String(dd.number).padStart(4, '0')}`, body: `${me(res).email} changed ${dd.title}: status ${String(dd.status).replace('_', ' ')}, severity ${dd.severity}.`, ref: `DEF-${String(dd.number).padStart(4, '0')}`, link: '/#/defects' }).catch(() => undefined);
+    else if (b.status || b.severity) void deps.alerter?.event(tenantId, 'defect', `Deemona QA: defect DEF-${String(dd.number).padStart(4, '0')} updated`, [`${me(res).email} changed DEF-${String(dd.number).padStart(4, '0')} (${dd.title}): status ${dd.status.replace('_', ' ')}, severity ${dd.severity}.`]);
     res.json({ ok: true });
   });
 
