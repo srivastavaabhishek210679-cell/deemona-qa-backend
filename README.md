@@ -221,3 +221,7 @@ npm run copy-db
 ```
 
 It creates the tables, copies every row (cases, approved tests, runs, evidence, saved logins, people) and checks the row counts. The local data is not changed, and a failed copy leaves the target empty. Stored test logins are encrypted with `QA_MASTER_KEY`, so the server must use the **same** key as this computer. Then set `DATABASE_URL` to the same connection string on Render.
+
+## Scheduled testing
+
+Schedules run daily, hourly, weekly, monthly or every N days, or are started by CI (`POST /api/ci/schedules/:id/trigger`, with an `Idempotency-Key`), by a release (`POST /api/ci/releases`) or by hand. Every start first claims a row in `schedule_runs` (unique per schedule and slot), so a repeated trigger, a second server or a restart never starts a run twice. A run lost in a restart is marked interrupted and is not started again. Production needs an owner or admin to allow it on the schedule, by typing the application name; CI tokens also need "allow production".

@@ -160,7 +160,7 @@ export async function runApplication(req: RunRequest): Promise<RunOutcome> {
       const sink = runStore.sinkFor(runId);
       const orchestrator = new Orchestrator(
         executor,
-        { record: async (r) => (await sink.record(r), req.onResult?.(r)) },
+        { record: async (r) => (await sink.record(req.meta?.plan?.evidence === false ? { ...r, evidence: [] } : r), req.onResult?.(r)) },
         { concurrency: workers, scenarioTimeoutMs: req.scenarioTimeoutMs },
       );
       const summary = await orchestrator.run(specs, req.signal);

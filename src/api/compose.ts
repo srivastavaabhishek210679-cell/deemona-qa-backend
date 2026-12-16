@@ -18,6 +18,7 @@ import { Alerter } from '../run/alerts.js';
 import { realEngineParts, type Engine } from '../run/jobs.js';
 import { RunManager, type ManagedRun, type StartRun } from '../run/manager.js';
 import { runApplication } from '../run/pipeline.js';
+import { ScheduleNotifier } from '../run/scheduleNotify.js';
 import { Scheduler, runSummaryLine } from '../run/scheduler.js';
 import { noteSchedule } from '../run/scheduleStore.js';
 import { createDashboard } from './dashboard.js';
@@ -122,12 +123,15 @@ export function composeDashboard(o: ComposeOptions) {
       if (run.scheduleId) {
         const line = runSummaryLine(run);
         await noteSchedule(o.db, run.scheduleId, line.status, line.note).catch(() => undefined);
+        // A scheduled run settles its slot, retries failures if asked, and tells its team. During a retry the first run's alerts wait.
+        const held = await scheduler.afterRun(run).catch(() => ({ holdAlerts: false }));
+        if (held.holdAlerts) return;
       }
       await alerter.afterRun(run);
       if (run.runId) await integrations.afterRun(run.tenantId, { runId: run.runId, applicationId: run.applicationId, applicationName: run.applicationName, name: run.meta?.name }).catch((e) => console.error('Integrations after run:', e instanceof Error ? e.message : e));
     },
   });
-  const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL });
+  const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL, notifier: new ScheduleNotifier(o.db, alerter), publicUrl });
   const reportScheduler = new ReportScheduler(o.db, mailer, publicUrl);
   const retention = new RetentionScheduler(o.db);
 
@@ -135,6 +139,7 @@ export function composeDashboard(o: ComposeOptions) {
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
   const app = createDashboard({
     integrations,
+    scheduler,
     db: o.db,
     vault: o.vault,
     auth,

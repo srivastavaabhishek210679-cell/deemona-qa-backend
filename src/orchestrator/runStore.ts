@@ -28,7 +28,7 @@ export interface RunMeta {
   triggeredBy?: string;
   rerunOf?: string;
   /** What was asked for, so the run can be repeated or exported. */
-  plan?: { ids?: string[]; sections?: string[]; parallel?: number; video?: boolean; environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios' };
+  plan?: { ids?: string[]; sections?: string[]; parallel?: number; video?: boolean; environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios'; ciRef?: string; /** From a schedule: the slot this run belongs to, and what is left of its retries. */ scheduleRunId?: string; attempt?: number; retriesLeft?: number; /** Keep screenshots and logs with the results (default yes). */ evidence?: boolean };
   /** The environment kind the run uses, when it is not the application's own. */
   environment?: string;
 }

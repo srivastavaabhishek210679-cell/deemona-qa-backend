@@ -46,6 +46,8 @@ import { allowedApps, loadPolicy, mayRunIn, mfaRequiredFor, type Policy } from '
 import { audit } from '../access/audit.js';
 import { registerAccessRoutes } from './access.js';
 import { registerSettingsRoutes } from './settings.js';
+import { registerScheduleRoutes } from './schedules.js';
+import type { Scheduler } from '../run/scheduler.js';
 import { matchSuite, registerSetupRoutes } from './appSetup.js';
 import { hashToken, registerIntegrationRoutes } from './integrations.js';
 import type { IntegrationService } from '../integrations/service.js';
@@ -92,6 +94,7 @@ export interface DashboardDeps {
   fetchImpl?: typeof fetch;
   /** Outside tools: issues, results, messages, events. */
   integrations?: IntegrationService;
+  scheduler?: Scheduler;
 }
 
 const uuid = z.string().uuid();
@@ -2126,6 +2129,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ state: run.status, runId: run.id, name: run.name, counts, passed: (counts.fail ?? 0) === 0 && (counts.blocked ?? 0) === 0, report: deps.publicUrl ? `${deps.publicUrl.replace(/\/$/, '')}/report/${run.id}` : null });
   });
 
+  registerScheduleRoutes(app, { db, need, me, scope, policyOf, registry: (res) => stores(res).registry, scheduler: deps.scheduler, ciAuth, publicUrl: deps.publicUrl ?? '', maxParallel });
   registerSetupRoutes(app, { db, need, me, scope, registry: (res) => stores(res).registry, blockPrivateTargets: deps.blockPrivateTargets, fetchImpl: deps.fetchImpl });
   registerSettingsRoutes(app, { db, need, me, scope, engine: deps.engine, blockPrivateTargets: deps.blockPrivateTargets, publicAlerts, emailIsReal: deps.mailKind !== 'console' });
   app.get('/api/alerts', need(), async (_req, res) => {

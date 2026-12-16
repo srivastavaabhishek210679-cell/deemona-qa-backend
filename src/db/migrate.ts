@@ -805,6 +805,56 @@ export const migrations: { id: string; sql: string }[] = [
       );
     `,
   },
+  {
+    id: '024_scheduled_testing',
+    sql: `
+      -- More ways to schedule, and what a schedule runs, where, and how.
+      ALTER TABLE schedules DROP CONSTRAINT schedules_kind_check;
+      ALTER TABLE schedules ADD CONSTRAINT schedules_kind_check CHECK (kind IN ('daily','hourly','weekly','monthly','custom','on_demand'));
+      ALTER TABLE schedules ADD COLUMN trigger_kind text NOT NULL DEFAULT 'time' CHECK (trigger_kind IN ('time','ci','release','manual'));
+      ALTER TABLE schedules ADD COLUMN suite text NOT NULL DEFAULT 'all';
+      ALTER TABLE schedules ADD COLUMN day_of_month integer;
+      ALTER TABLE schedules ADD COLUMN every_days integer;
+      ALTER TABLE schedules ADD COLUMN start_date date;
+      ALTER TABLE schedules ADD COLUMN retries integer NOT NULL DEFAULT 0 CHECK (retries BETWEEN 0 AND 2);
+      ALTER TABLE schedules ADD COLUMN capture_evidence boolean NOT NULL DEFAULT true;
+      ALTER TABLE schedules ADD COLUMN video boolean NOT NULL DEFAULT false;
+      ALTER TABLE schedules ADD COLUMN generate_report boolean NOT NULL DEFAULT true;
+      ALTER TABLE schedules ADD COLUMN browser text;
+      ALTER TABLE schedules ADD COLUMN device text;
+      ALTER TABLE schedules ADD COLUMN notify jsonb NOT NULL DEFAULT '{"success":false,"failure":true,"missed":true,"repeated":true,"repeatedAfter":3,"teamId":null}';
+      -- Production runs need someone to have allowed this schedule to, by name.
+      ALTER TABLE schedules ADD COLUMN allow_production boolean NOT NULL DEFAULT false;
+      ALTER TABLE schedules ADD COLUMN production_confirmed_by text;
+      ALTER TABLE schedules ADD COLUMN draft boolean NOT NULL DEFAULT false;
+      ALTER TABLE schedules ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+      ALTER TABLE schedules ADD COLUMN updated_by text NOT NULL DEFAULT '';
+
+      -- One row for every time a schedule was due or triggered. The unique key is the claim: two servers, a restart
+      -- or a repeated trigger can never start the same slot twice.
+      CREATE TABLE schedule_runs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        schedule_id uuid NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        slot_key text NOT NULL,
+        trigger text NOT NULL CHECK (trigger IN ('time','ci','release','manual')),
+        due_at timestamptz NOT NULL,
+        started_at timestamptz,
+        finished_at timestamptz,
+        status text NOT NULL,
+        note text NOT NULL DEFAULT '',
+        actor text NOT NULL DEFAULT 'system',
+        run_id uuid,
+        attempts integer NOT NULL DEFAULT 1,
+        counts jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (schedule_id, slot_key)
+      );
+      CREATE INDEX idx_schedule_runs_tenant ON schedule_runs (tenant_id, due_at DESC);
+      CREATE INDEX idx_schedule_runs_schedule ON schedule_runs (schedule_id, due_at DESC);
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {
