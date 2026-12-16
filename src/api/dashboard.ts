@@ -47,6 +47,8 @@ import { audit } from '../access/audit.js';
 import { registerAccessRoutes } from './access.js';
 import { registerSettingsRoutes } from './settings.js';
 import { matchSuite, registerSetupRoutes } from './appSetup.js';
+import { hashToken, registerIntegrationRoutes } from './integrations.js';
+import type { IntegrationService } from '../integrations/service.js';
 import { getSection } from '../settings/store.js';
 import { cleanCustomValues, EDITORS } from '../settings/schema.js';
 import { EnvironmentStore } from '../settings/environments.js';
@@ -88,6 +90,8 @@ export interface DashboardDeps {
   publicUrl?: string;
   /** For tests: how the connectivity check reaches the application. */
   fetchImpl?: typeof fetch;
+  /** Outside tools: issues, results, messages, events. */
+  integrations?: IntegrationService;
 }
 
 const uuid = z.string().uuid();
@@ -210,7 +214,8 @@ export function createDashboard(deps: DashboardDeps) {
       res.status(403).json({ error: 'This address is not allowed.' });
       return;
     }
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
+    // CI calls (/api/ci) carry a bearer access token and never use the session cookie, so a forged cross-site post cannot use them.
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !req.path.startsWith('/api/ci/')) {
       const origin = req.header('origin');
       let originHost = '';
       try {
@@ -1346,7 +1351,7 @@ export function createDashboard(deps: DashboardDeps) {
   };
   const launch = async (res: Response, a: Awaited<ReturnType<TenantRegistry['getApplication']>>, o: {
     ids?: string[]; sections?: string[]; suite?: string; name?: string; parallel?: number; headless?: boolean; rerunOf?: string; confirmProduction?: string; video?: boolean;
-    environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios';
+    environmentId?: string; browser?: 'chromium' | 'firefox' | 'webkit'; device?: 'desktop' | 'android' | 'ios'; ciRef?: string;
   }) => {
     const { tenantId, scenarioStore } = stores(res);
     if (a.status !== 'active') throw new AuthError(`${a.name} is ${a.status}. Mark it active before running its tests.`, 409);
@@ -1385,7 +1390,7 @@ export function createDashboard(deps: DashboardDeps) {
         meta: {
           name: o.name || `${a.name}${env ? ` (${env.name})` : ''} – ${suiteLabel(suite)}`, suite, triggeredBy: me(res).email, rerunOf: o.rerunOf,
           environment: env?.kind,
-          plan: { ids, sections: o.sections, parallel: workers, ...(o.video ? { video: true } : {}), ...(env ? { environmentId: env.id } : {}), ...(o.browser ? { browser: o.browser } : {}), ...(o.device ? { device: o.device } : {}) },
+          plan: { ids, sections: o.sections, parallel: workers, ...(o.video ? { video: true } : {}), ...(env ? { environmentId: env.id } : {}), ...(o.browser ? { browser: o.browser } : {}), ...(o.device ? { device: o.device } : {}), ...(o.ciRef ? { ciRef: o.ciRef } : {}) },
         },
       });
       return { started: run.state === 'running', queued: run.state === 'queued', total: selected.length, workers: run.workers, application: a.name };
@@ -2065,6 +2070,62 @@ export function createDashboard(deps: DashboardDeps) {
       lastSentAt: a.lastSentAt?.toISOString() ?? null, lastError: a.lastError, emailIsReal: deps.mailKind !== 'console',
     };
   };
+  if (deps.integrations) registerIntegrationRoutes(app, { db, need, me, svc: deps.integrations, publicAlerts, emailIsReal: deps.mailKind !== 'console', publicUrl: deps.publicUrl ?? '' });
+
+  // ---- CI: start a run and read its result with an access token (REST API) ----
+  const ciLimiter = new RateLimiter(120 * k, 3600_000);
+  const ciAuth = async (req: Request, res: Response): Promise<any | null> => {
+    const m = /^Bearer\s+(dqa_[A-Za-z0-9_-]{20,})$/.exec(req.header('authorization') ?? '');
+    if (!m) { res.status(401).json({ error: 'Send an access token: Authorization: Bearer dqa_…' }); return null; }
+    if (!ciLimiter.take(hashToken(m[1]!).slice(0, 16))) { res.status(429).json({ error: 'Too many requests for this token. Try again later.' }); return null; }
+    const t = (await db.query(`UPDATE ci_tokens SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) RETURNING *`, [hashToken(m[1]!)])).rows[0] as any;
+    if (!t) { res.status(401).json({ error: 'This access token is not valid, has expired or was revoked.' }); return null; }
+    // The token acts as a tester limited to its applications; it can start runs and read results, nothing else.
+    const policy = await loadPolicy(db, t.tenant_id);
+    const p2 = JSON.parse(JSON.stringify(policy)) as Policy;
+    if (t.allow_production && !p2.envRun.production.includes('tester')) p2.envRun.production.push('tester');
+    if (!t.allow_production) p2.envRun.production = p2.envRun.production.filter((r) => r === 'owner');
+    res.locals.user = { userId: '00000000-0000-0000-0000-000000000000', tenantId: t.tenant_id, role: 'tester', email: `api-token:${t.name}`, workspace: '', fullName: t.name } as SessionUser;
+    res.locals.policy = p2;
+    res.locals.allowed = t.app_ids ?? null;
+    return t;
+  };
+  app.post('/api/ci/runs', async (req, res) => {
+    const tok = await ciAuth(req, res);
+    if (!tok) return;
+    const b = z.object({ application: z.string().trim().min(2).max(80), suite: z.string().max(80).default('all'), environment: z.string().trim().max(40).optional(), name: z.string().trim().max(120).optional() }).strict().parse(req.body ?? {});
+    const { registry } = stores(res);
+    const apps = await registry.listApplications();
+    const a = apps.find((x) => x.id === b.application || x.code.toUpperCase() === b.application.toUpperCase());
+    if (!a) { res.status(404).json({ error: 'No application with that code or ID for this token.' }); return; }
+    let environmentId: string | undefined;
+    if (b.environment) {
+      const e = (await new EnvironmentStore(db, tok.tenant_id).forApp(a.id)).find((x) => x.name.toLowerCase() === b.environment!.toLowerCase() || x.kind === b.environment!.toLowerCase());
+      if (!e) { res.status(404).json({ error: `${a.name} has no environment called ${b.environment}.` }); return; }
+      if (e.kind === 'production' && !tok.allow_production) { res.status(403).json({ error: 'This token may not run tests in production.' }); return; }
+      environmentId = e.id;
+    } else if (a.environment === 'production' && !tok.allow_production) { res.status(403).json({ error: `${a.name} is a production application and this token may not run tests in production. Name a non-production environment.` }); return; }
+    const ciRef = 'ci_' + randomBytes(12).toString('base64url');
+    const r = await launch(res, a, { suite: b.suite, name: b.name || `${a.name} – CI (${tok.name})`, environmentId, confirmProduction: a.name, parallel: 1, ciRef });
+    await audit(db, tok.tenant_id, `api-token:${tok.name}`, 'api_token.run_started', a.name, { suite: b.suite, environment: b.environment ?? 'primary' }, req.ip ?? '');
+    res.status(202).json({ ...r, ref: ciRef, statusUrl: `/api/ci/runs/${ciRef}` });
+  });
+  // The run started from CI: queued, running or finished, with counts and a report link.
+  app.get('/api/ci/runs/:qid', async (req, res) => {
+    const tok = await ciAuth(req, res);
+    if (!tok) return;
+    const qid = z.string().max(80).parse(req.params.qid);
+    const run = (await db.query(`SELECT r.id, r.application_id, r.status, r.name FROM runs r WHERE r.tenant_id = $1 AND r.plan->>'ciRef' = $2 LIMIT 1`, [tok.tenant_id, qid])).rows[0] as any;
+    if (!run || run.status === 'running') {
+      const live = [...manager.queuedFor(tok.tenant_id), ...(manager.current && manager.current.tenantId === tok.tenant_id ? [manager.current] : [])].find((x) => (x.meta as any)?.plan?.ciRef === qid);
+      if (live && (!tok.app_ids || tok.app_ids.includes(live.applicationId))) { res.json({ state: live.state, application: live.applicationName, done: live.done.length, total: live.total }); return; }
+    }
+    if (!run || (tok.app_ids && !tok.app_ids.includes(run.application_id))) { res.status(404).json({ error: 'Run not found.' }); return; }
+    const c = (await db.query(`SELECT status, count(*)::int AS n FROM run_results WHERE run_id = $1 GROUP BY status`, [run.id])).rows as any[];
+    const counts = Object.fromEntries(c.map((x) => [x.status, x.n]));
+    res.json({ state: run.status, runId: run.id, name: run.name, counts, passed: (counts.fail ?? 0) === 0 && (counts.blocked ?? 0) === 0, report: deps.publicUrl ? `${deps.publicUrl.replace(/\/$/, '')}/report/${run.id}` : null });
+  });
+
   registerSetupRoutes(app, { db, need, me, scope, registry: (res) => stores(res).registry, blockPrivateTargets: deps.blockPrivateTargets, fetchImpl: deps.fetchImpl });
   registerSettingsRoutes(app, { db, need, me, scope, engine: deps.engine, blockPrivateTargets: deps.blockPrivateTargets, publicAlerts, emailIsReal: deps.mailKind !== 'console' });
   app.get('/api/alerts', need(), async (_req, res) => {
@@ -2703,6 +2764,7 @@ export function createDashboard(deps: DashboardDeps) {
       `${me(res).email} raised ${b.severity} defect DEF-${String(d!.number).padStart(4, '0')}: ${b.title}`, `Case ${x.scenario_external_id}.`,
       ...(deps.alerter?.publicUrl ? [`Open the run (sign in first): ${deps.alerter.publicUrl.replace(/\/$/, '')}/#/run/${x.run_id}`] : []),
     ]);
+    if (deps.integrations) void deps.integrations.onDefect(tenantId, d!.id, me(res).email).catch(() => undefined);
     res.status(201).json({ defect: d });
   });
   app.get('/api/test-runs/:id/defects', need(), async (req, res) => {

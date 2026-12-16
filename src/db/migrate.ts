@@ -733,6 +733,78 @@ export const migrations: { id: string; sql: string }[] = [
       );
     `,
   },
+  {
+    id: '023_integrations',
+    sql: `
+      -- Connections to outside tools. Secrets are sealed with the master key; only a hint is kept in clear.
+      CREATE TABLE integrations (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        provider text NOT NULL,
+        name text NOT NULL,
+        status text NOT NULL DEFAULT 'setup' CHECK (status IN ('setup','connected','disconnected','error')),
+        auth_method text NOT NULL DEFAULT 'token',
+        config jsonb NOT NULL DEFAULT '{}',
+        secret_sealed text,
+        secret_hint text NOT NULL DEFAULT '',
+        connected_at timestamptz,
+        connected_by text NOT NULL DEFAULT '',
+        rotated_at timestamptz,
+        last_checked_at timestamptz,
+        last_sync_at timestamptz,
+        last_error text,
+        failures integer NOT NULL DEFAULT 0,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, provider, name)
+      );
+      -- What each integration did: never secrets, never request bodies.
+      CREATE TABLE integration_logs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        integration_id uuid NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        at timestamptz NOT NULL DEFAULT now(),
+        action text NOT NULL,
+        ok boolean NOT NULL,
+        status integer,
+        ms integer,
+        detail text NOT NULL DEFAULT '',
+        actor text NOT NULL DEFAULT ''
+      );
+      CREATE INDEX integration_logs_by ON integration_logs (integration_id, at DESC);
+      -- Test-to-issue traceability: a defect (and its case) linked to an issue in another tool.
+      CREATE TABLE issue_links (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        integration_id uuid NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        defect_id uuid REFERENCES defects(id) ON DELETE CASCADE,
+        application_id uuid NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+        scenario_external_id text NOT NULL DEFAULT '',
+        external_key text NOT NULL,
+        external_url text NOT NULL DEFAULT '',
+        external_status text NOT NULL DEFAULT '',
+        done boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        synced_at timestamptz
+      );
+      CREATE INDEX issue_links_case ON issue_links (tenant_id, application_id, scenario_external_id);
+      -- Access tokens for CI (REST API): stored as hashes, limited to starting runs and reading their results.
+      CREATE TABLE ci_tokens (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        token_hash text NOT NULL UNIQUE,
+        hint text NOT NULL,
+        app_ids uuid[],
+        allow_production boolean NOT NULL DEFAULT false,
+        created_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz,
+        last_used_at timestamptz,
+        revoked_at timestamptz
+      );
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

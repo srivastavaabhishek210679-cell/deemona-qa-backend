@@ -33,7 +33,7 @@ const MODEL_LABEL = (m: string) => {
 };
 const INTEGRATIONS = [
   { id: 'jira', name: 'Jira', kind: 'Defect tracking' }, { id: 'github', name: 'GitHub', kind: 'CI/CD & code' },
-  { id: 'slack', name: 'Slack', kind: 'Messages' }, { id: 'teams', name: 'Microsoft Teams', kind: 'Messages' }, { id: 'trello', name: 'Trello', kind: 'Boards' },
+  { id: 'slack', name: 'Slack', kind: 'Messages' }, { id: 'teams', name: 'Microsoft Teams', kind: 'Messages' }, { id: 'testrail', name: 'TestRail', kind: 'Test results' },
 ];
 
 /** Settings: workspace-wide options, environments, AI, execution, notifications, security summary and usage. */
@@ -67,8 +67,11 @@ export function registerSettingsRoutes(app: Express, d: SettingsDeps): void {
       environmentKinds: ENV_KINDS,
       execution: { browsers: BROWSER_LABEL, devices: DEVICE_LABEL, mode: 'This server (hosted runner)' },
       notifications: { ...alerts, emailIsReal: d.emailIsReal },
-      integrations: INTEGRATIONS.map((i) => ({ ...i, connected: i.id === 'slack' ? Boolean(alerts.slackSet) : i.id === 'teams' ? Boolean(alerts.teamsSet) : false,
-        note: i.id === 'slack' || i.id === 'teams' ? 'Notifications only, by incoming webhook' : 'Connection comes with the Integrations screen' })),
+      integrations: await (async () => {
+        const live = new Set(((await db.query(`SELECT DISTINCT provider FROM integrations WHERE tenant_id = $1 AND status = 'connected'`, [t])).rows as any[]).map((r) => r.provider));
+        return INTEGRATIONS.map((i) => ({ ...i, connected: i.id === 'slack' ? Boolean(alerts.slackSet) : i.id === 'teams' ? Boolean(alerts.teamsSet) : live.has(i.id),
+          note: i.id === 'slack' || i.id === 'teams' ? 'Notifications only, by incoming webhook' : live.has(i.id) ? 'Connected on the Integrations screen' : 'Connect it on the Integrations screen' }));
+      })(),
       security: {
         sso: false, mfaRequired: policy.mfaRequired, appScoped: policy.appScoped, criticalApproval: policy.criticalApproval, sessionDays: policy.sessionDays, idleMinutes: policy.idleMinutes,
         users: await n(`SELECT count(*)::int AS n FROM users WHERE tenant_id = $1 AND disabled_at IS NULL`), mfaUsers: await n(`SELECT count(*)::int AS n FROM users WHERE tenant_id = $1 AND disabled_at IS NULL AND mfa_enabled_at IS NOT NULL`),

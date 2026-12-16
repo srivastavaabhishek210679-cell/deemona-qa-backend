@@ -1,6 +1,7 @@
 import { loadPolicy } from '../access/policy.js';
 import { getSection } from '../settings/store.js';
 import { RetentionScheduler } from '../settings/retention.js';
+import { IntegrationService } from '../integrations/service.js';
 import { LiveRecorder } from '../recorder/live.js';
 import { ReportScheduler } from '../reports/scheduled.js';
 import path from 'node:path';
@@ -103,6 +104,10 @@ export function composeDashboard(o: ComposeOptions) {
     browserOpts: o.browserOpts,
   };
   const alerter = new Alerter({ db: o.db, mailer, publicUrl, blockPrivateTargets, vault: o.vault });
+  const integrations = new IntegrationService(o.db, o.vault, {
+    publicUrl, blockPrivate: blockPrivateTargets,
+    jiraOAuth: config.QA_JIRA_CLIENT_ID && config.QA_JIRA_CLIENT_SECRET ? { clientId: config.QA_JIRA_CLIENT_ID, clientSecret: config.QA_JIRA_CLIENT_SECRET, redirectUri: `${publicUrl.replace(/\/$/, '')}/api/integrations/oauth/jira/callback` } : null,
+  });
   const manager = new RunManager(startRun, {
     onFinished: async (run: ManagedRun) => {
       // Tests the AI just wrote wait for review: tell the people who approve, if they want to know.
@@ -119,6 +124,7 @@ export function composeDashboard(o: ComposeOptions) {
         await noteSchedule(o.db, run.scheduleId, line.status, line.note).catch(() => undefined);
       }
       await alerter.afterRun(run);
+      if (run.runId) await integrations.afterRun(run.tenantId, { runId: run.runId, applicationId: run.applicationId, applicationName: run.applicationName, name: run.meta?.name }).catch((e) => console.error('Integrations after run:', e instanceof Error ? e.message : e));
     },
   });
   const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL });
@@ -128,6 +134,7 @@ export function composeDashboard(o: ComposeOptions) {
   // The Test Recorder runs an invisible browser here and shows it in the page, so it also works on a hosted copy.
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
   const app = createDashboard({
+    integrations,
     db: o.db,
     vault: o.vault,
     auth,
@@ -145,5 +152,5 @@ export function composeDashboard(o: ComposeOptions) {
     reportMailer: mailer,
     publicUrl,
   });
-  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler, retention };
+  return { app, auth, mailer, publicUrl, manager, scheduler, liveRecorder, reportScheduler, retention, integrations };
 }
