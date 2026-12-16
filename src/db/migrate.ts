@@ -968,6 +968,58 @@ export const migrations: { id: string; sql: string }[] = [
       );
     `,
   },
+  {
+    id: '026_billing',
+    sql: `
+      CREATE TABLE subscriptions (
+        tenant_id uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+        plan text NOT NULL CHECK (plan IN ('starter','professional','business','enterprise')),
+        status text NOT NULL CHECK (status IN ('trial','active','expired','cancelled')),
+        cycle text NOT NULL DEFAULT 'monthly' CHECK (cycle IN ('monthly','annual')),
+        period_start timestamptz NOT NULL,
+        period_end timestamptz NOT NULL,
+        pending_plan text CHECK (pending_plan IN ('starter','professional','business')),
+        pending_cycle text CHECK (pending_cycle IN ('monthly','annual')),
+        alerts_on boolean NOT NULL DEFAULT true,
+        thresholds jsonb NOT NULL DEFAULT '[80,90,100]',
+        payment_method jsonb NOT NULL DEFAULT '{}',
+        billing jsonb NOT NULL DEFAULT '{}',
+        updated_by text NOT NULL DEFAULT '',
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE subscription_addons (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        kind text NOT NULL CHECK (kind IN ('executions','ai','parallel','users')),
+        quantity integer NOT NULL CHECK (quantity BETWEEN 1 AND 100),
+        added_by text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        removed_at timestamptz
+      );
+      CREATE INDEX subscription_addons_tenant ON subscription_addons (tenant_id) WHERE removed_at IS NULL;
+      CREATE TABLE invoices (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        number integer NOT NULL,
+        period_start timestamptz NOT NULL,
+        period_end timestamptz NOT NULL,
+        plan text NOT NULL,
+        items jsonb NOT NULL DEFAULT '[]',
+        subtotal integer NOT NULL,
+        gst integer NOT NULL,
+        total integer NOT NULL,
+        status text NOT NULL DEFAULT 'due' CHECK (status IN ('due','paid','void')),
+        billing jsonb NOT NULL DEFAULT '{}',
+        issued_at timestamptz NOT NULL DEFAULT now(),
+        due_at timestamptz NOT NULL,
+        paid_at timestamptz,
+        payment_ref text NOT NULL DEFAULT '',
+        UNIQUE (tenant_id, number),
+        UNIQUE (tenant_id, period_start)
+      );
+    `,
+  },
 ];
 
 export async function migrate(db: Db): Promise<string[]> {

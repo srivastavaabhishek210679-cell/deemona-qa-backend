@@ -236,3 +236,14 @@ Every run, failure, defect, approval, schedule and environment event is recorded
 - **Environment checks** run only when an "environment unavailable" rule is on. A hosted copy skips private addresses.
 - Read state, preferences and the unread count are per person, and people only see applications they can access.
 - A weekly QA summary is sent once per week at the configured time.
+
+## Subscription and usage
+
+The **Subscription & Usage** page shows the plan, usage against limits, add-ons, licences and invoices.
+
+- **Plans and prices are proposed, not final.** They are constants in `src/billing/plans.ts` (Starter, Professional, Business, Enterprise by contract) and are meant to be edited. Charging is by execution capacity, AI generations, parallel runners and add-ons, not only per user.
+- **New workspaces start a 30-day Professional trial.** Nothing is charged. When it ends the status becomes Expired until an owner or admin picks a plan.
+- **Limits are soft.** They are measured and alerted on (80 / 90 / 100 % by default, once per period) but never block a run.
+- **Upgrades apply immediately; downgrades apply at the period end,** and are refused while apps or users exceed the lower plan's limits.
+- **No payment gateway is connected.** Invoices (18 % GST, annual = 10 months) are generated at each period end and downloaded as HTML. Owners and admins record an offline payment reference (NEFT/UPI/cheque). Card or bank account numbers are never stored; online card payments would need a gateway such as Razorpay.
+- Billing records are visible to owners and admins only; everyone can see usage. Every change is written to the audit trail.

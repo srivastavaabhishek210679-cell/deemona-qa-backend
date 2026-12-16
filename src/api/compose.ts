@@ -18,6 +18,7 @@ import { Alerter } from '../run/alerts.js';
 import { realEngineParts, type Engine } from '../run/jobs.js';
 import { RunManager, type ManagedRun, type StartRun } from '../run/manager.js';
 import { runApplication } from '../run/pipeline.js';
+import { BillingService } from '../billing/service.js';
 import { NotificationService } from '../notify/service.js';
 import { ScheduleNotifier } from '../run/scheduleNotify.js';
 import { Scheduler, runSummaryLine } from '../run/scheduler.js';
@@ -137,13 +138,14 @@ export function composeDashboard(o: ComposeOptions) {
   });
   const scheduler = new Scheduler(o.db, manager, { maxParallel: config.QA_MAX_PARALLEL, notifier: new ScheduleNotifier(o.db, alerter, notifier), publicUrl });
   notifier.attachManager(manager);
+  const billing = new BillingService(o.db, { notifier });
   const reportScheduler = new ReportScheduler(o.db, mailer, publicUrl);
   const retention = new RetentionScheduler(o.db);
 
   // The Test Recorder runs an invisible browser here and shows it in the page, so it also works on a hosted copy.
   const liveRecorder = new LiveRecorder({ ...o.browserOpts(), blockPrivateTargets, maxSessions: Number(process.env.QA_RECORDER_SESSIONS ?? 2) || 2 });
   const app = createDashboard({
-    notifier,
+    notifier, billing,
     integrations,
     scheduler,
     db: o.db,
@@ -163,5 +165,5 @@ export function composeDashboard(o: ComposeOptions) {
     reportMailer: mailer,
     publicUrl,
   });
-  return { app, auth, mailer, publicUrl, manager, notifier, scheduler, liveRecorder, reportScheduler, retention, integrations };
+  return { app, auth, mailer, publicUrl, manager, notifier, billing, scheduler, liveRecorder, reportScheduler, retention, integrations };
 }

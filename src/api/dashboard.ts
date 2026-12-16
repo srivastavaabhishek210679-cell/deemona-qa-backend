@@ -48,6 +48,8 @@ import { registerAccessRoutes } from './access.js';
 import { registerSettingsRoutes } from './settings.js';
 import { NotificationService } from '../notify/service.js';
 import { registerNotificationRoutes } from './notifications.js';
+import { registerBillingRoutes } from './billing.js';
+import { BillingService } from '../billing/service.js';
 import { registerScheduleRoutes } from './schedules.js';
 import type { Scheduler } from '../run/scheduler.js';
 import { matchSuite, registerSetupRoutes } from './appSetup.js';
@@ -98,6 +100,7 @@ export interface DashboardDeps {
   integrations?: IntegrationService;
   scheduler?: Scheduler;
   notifier?: NotificationService;
+  billing?: BillingService;
 }
 
 const uuid = z.string().uuid();
@@ -2133,6 +2136,7 @@ export function createDashboard(deps: DashboardDeps) {
     res.json({ state: run.status, runId: run.id, name: run.name, counts, passed: (counts.fail ?? 0) === 0 && (counts.blocked ?? 0) === 0, report: deps.publicUrl ? `${deps.publicUrl.replace(/\/$/, '')}/report/${run.id}` : null });
   });
 
+  if (deps.billing) registerBillingRoutes(app, { db, need, me, svc: deps.billing });
   if (deps.notifier) registerNotificationRoutes(app, { db, need, me, scope, svc: deps.notifier });
   registerScheduleRoutes(app, { db, need, me, scope, policyOf, registry: (res) => stores(res).registry, scheduler: deps.scheduler, ciAuth, publicUrl: deps.publicUrl ?? '', maxParallel });
   registerSetupRoutes(app, { db, need, me, scope, registry: (res) => stores(res).registry, blockPrivateTargets: deps.blockPrivateTargets, fetchImpl: deps.fetchImpl });

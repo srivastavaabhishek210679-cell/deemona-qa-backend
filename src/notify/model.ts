@@ -22,7 +22,7 @@ export const KIND_CATEGORY: Record<string, Category> = {
   run_failed: 'failures', high_failure_rate: 'failures', run_recovered: 'failures', run_delay: 'failures',
   defect_created: 'defects', defect_updated: 'defects',
   scheduled_started: 'scheduled', scheduled_completed: 'scheduled', scheduled_missed: 'scheduled', schedule_repeated: 'scheduled',
-  env_unavailable: 'environment', env_recovered: 'environment', approval: 'environment', weekly_summary: 'environment', system: 'environment',
+  env_unavailable: 'environment', env_recovered: 'environment', approval: 'environment', weekly_summary: 'environment', system: 'environment', usage_threshold: 'environment',
 };
 export const categoryOf = (kind: string): Category => KIND_CATEGORY[kind] ?? 'environment';
 
